@@ -58,6 +58,32 @@ during research made 3,150 file syscalls, 776 of which returned `ENOENT`.
 - Paths opened for writing or creation are recorded as outputs and excluded
   from the input set.
 
+- Calls that carry `AT_EMPTY_PATH` (how glibc implements `fstat`) name a file
+  descriptor, not a path. The filter allows them in the kernel without a
+  notification.
+- Installing the filter sets `no_new_privs`, so setuid programs such as
+  `sudo` do not gain privileges under the harness.
+- The supervisor keeps serving until every traced process has exited,
+  including background processes the command leaves behind.
+
+### Scopes
+
+A scope is a labelled set of processes, in practice one spec file. Scopes are
+controlled by markers sent through the traced syscall stream itself, so they
+are ordered with respect to real file accesses:
+
+- A process opens a scope for itself and its descendants by probing
+  `/.lazy-rspec/mark/begin/<label>`, for example with `File.exist?`.
+- Any process closes it by probing `/.lazy-rspec/mark/end/<label>`. The scope's
+  path states are snapshotted at that point.
+- Accesses outside any labelled scope belong to the root scope, which becomes
+  the prelude set.
+
+A process seen for the first time is placed in the scope of its nearest
+ancestor, found through `/proc/<pid>/status`. The supervisor holds
+`/proc/<tid>` open for each known task; lookups through that descriptor fail
+once the task is gone, so a reused pid is never mistaken for the old task.
+
 ### Ruby shim (gem)
 
 - A fork server loads `spec_helper` / `rails_helper` once, then forks one
@@ -91,8 +117,9 @@ Every consulted path is reduced to one state hash:
 - Paths outside the project root (gems, the Ruby install) are not tracked
   individually. They are covered by the global key. Path gems inside the
   project root are tracked normally.
-- Configurable ignore list, defaulting to `tmp/`, `log/`, `coverage/` and
-  `.lazy-rspec/`.
+- Configurable ignore list, defaulting to `tmp/`, `log/`, `coverage/`,
+  `.lazy-rspec/` and `.git/`. `.git/` is ignored because tools that shell out
+  to git read its index, which changes on every commit.
 
 ### Merkle structure
 
@@ -219,7 +246,7 @@ never cause a skip.
 
 ## Milestones
 
-1. **Tracer.** Supervisor, seccomp filter, path resolution, path-state
+1. **Tracer (done).** Supervisor, seccomp filter, path resolution, path-state
    hashing, stat cache. Tested against small C and Ruby programs.
 2. **Fork server.** Ruby gem, per-file forking, result pipe, RSpec formatter
    integration, attribution by pid.

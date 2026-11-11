@@ -1,0 +1,158 @@
+//! Reduce a path to a state hash: what a traced process would have observed
+//! by consulting it.
+
+use crate::paths::Policy;
+use crate::statcache::{hash_file, now_ns, Stamp, StatCache};
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Absent,
+    File,
+    /// Directory whose entries were read.
+    DirListing,
+    /// Directory that was only checked for existence.
+    DirExists,
+    /// Device, socket, FIFO: present, contents not hashed.
+    Other,
+    /// Present but unreadable.
+    Error,
+}
+
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Absent => "absent",
+            Kind::File => "file",
+            Kind::DirListing => "dir",
+            Kind::DirExists => "dir-exists",
+            Kind::Other => "other",
+            Kind::Error => "error",
+        }
+    }
+
+    fn tag(self) -> u8 {
+        self as u8
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct State {
+    pub kind: Kind,
+    pub digest: [u8; 32],
+}
+
+impl State {
+    fn bare(kind: Kind) -> State {
+        State { kind, digest: [0; 32] }
+    }
+}
+
+/// State of project-relative path `rel`. `listed` says whether a directory
+/// at this path had its entries read, as opposed to only being stat'ed.
+pub fn state_of(policy: &Policy, cache: &mut StatCache, rel: &[u8], listed: bool) -> State {
+    let abs = policy.absolute(rel);
+    let lmeta = match std::fs::symlink_metadata(&abs) {
+        Ok(m) => m,
+        Err(e) => return State::bare(missing_or_error(&e)),
+    };
+    if !lmeta.file_type().is_symlink() {
+        return state_of_target(policy, cache, rel, &lmeta, listed);
+    }
+    // A symlink's state is its target string combined with the state of
+    // whatever it resolves to.
+    let target = std::fs::read_link(&abs).unwrap_or_default();
+    let inner = match std::fs::metadata(&abs) {
+        Ok(m) => state_of_target(policy, cache, rel, &m, listed),
+        Err(e) => State::bare(missing_or_error(&e)),
+    };
+    let mut h = blake3::Hasher::new();
+    h.update(b"link\0");
+    h.update(&(target.as_os_str().len() as u64).to_le_bytes());
+    h.update(target.as_os_str().as_bytes());
+    h.update(&[inner.kind.tag()]);
+    h.update(&inner.digest);
+    State { kind: inner.kind, digest: *h.finalize().as_bytes() }
+}
+
+fn missing_or_error(e: &io::Error) -> Kind {
+    match e.raw_os_error() {
+        Some(libc::ENOENT) | Some(libc::ENOTDIR) => Kind::Absent,
+        _ => Kind::Error,
+    }
+}
+
+fn state_of_target(
+    policy: &Policy,
+    cache: &mut StatCache,
+    rel: &[u8],
+    meta: &std::fs::Metadata,
+    listed: bool,
+) -> State {
+    let abs = policy.absolute(rel);
+    if meta.is_dir() {
+        if !listed {
+            return State::bare(Kind::DirExists);
+        }
+        return match hash_listing(policy, rel) {
+            Ok(digest) => State { kind: Kind::DirListing, digest },
+            Err(_) => State::bare(Kind::Error),
+        };
+    }
+    if !meta.is_file() {
+        return State::bare(Kind::Other);
+    }
+    let stamp = Stamp::of(meta);
+    if let Some(digest) = cache.lookup(rel, &stamp) {
+        return State { kind: Kind::File, digest };
+    }
+    let started = now_ns();
+    let digest = match hash_file(&abs) {
+        Ok(d) => d,
+        Err(_) => return State::bare(Kind::Error),
+    };
+    // Only cache when the file was not modified while it was being read.
+    if let Ok(after) = std::fs::metadata(&abs) {
+        if Stamp::of(&after) == stamp {
+            cache.store(rel, stamp, digest, started);
+        }
+    }
+    State { kind: Kind::File, digest }
+}
+
+/// Hash of a directory's sorted entry names, leaving out ignored paths so
+/// that, for example, creating `tmp/` does not change the root's listing.
+fn hash_listing(policy: &Policy, rel: &[u8]) -> io::Result<[u8; 32]> {
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    for entry in std::fs::read_dir(policy.absolute(rel))? {
+        let name = entry?.file_name().as_bytes().to_vec();
+        let child = if rel == b"." { name.clone() } else { [rel, b"/", &name[..]].concat() };
+        if !policy.is_ignored(&child) {
+            names.push(name);
+        }
+    }
+    names.sort();
+    let mut h = blake3::Hasher::new();
+    for n in &names {
+        h.update(&(n.len() as u64).to_le_bytes());
+        h.update(n);
+    }
+    Ok(*h.finalize().as_bytes())
+}
+
+/// Hash of a set of (path, state) pairs. `entries` must be sorted by path.
+pub fn set_hash(entries: &[(Vec<u8>, State)]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    for (path, state) in entries {
+        h.update(&(path.len() as u64).to_le_bytes());
+        h.update(path);
+        h.update(&[state.kind.tag()]);
+        h.update(&state.digest);
+    }
+    *h.finalize().as_bytes()
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}

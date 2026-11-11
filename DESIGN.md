@@ -17,6 +17,7 @@ Linux only. Requires kernel 5.19 or newer.
 | Cache | Append-only, mergeable, behind a backend interface |
 | Backends in v1 | Filesystem only (interface must also fit AWS S3 and DynamoDB) |
 | In scope for v1 | Rails support, CI-shareable cache |
+| Rails boot | Harness disables bootsnap and eager loading |
 | Out of scope for v1 | Parallel workers, watch mode, S3 and DynamoDB backends, ptrace fallback |
 
 ## Background
@@ -180,16 +181,21 @@ never cause a skip.
 
 ## Rails support
 
-- Recording requires `config.eager_load = false`. With eager loading every app
-  file is consulted at boot, lands in the prelude, and any change invalidates
-  every spec. The harness detects eager loading and refuses to record.
+- The harness disables eager loading. With eager loading every app file is
+  consulted at boot, lands in the prelude, and any change invalidates every
+  spec. The gem's Railtie sets `config.eager_load = false` in
+  `before_initialize`, overriding `config/environments/test.rb` (whose Rails
+  default turns eager loading on when `CI` is set). After boot the fork server
+  checks the setting and aborts if something turned it back on.
+- The harness disables bootsnap by setting `DISABLE_BOOTSNAP=1` in the fork
+  server's environment before the app boots. Every `require` and autoload then
+  reads its source file directly, so dependencies are always visible to the
+  tracer and no bootsnap cache state can affect results. The cost is a slower
+  boot, paid once per run because specs fork from the booted server.
 - ActiveRecord connections are re-established in each forked child.
 - `before(:suite)` hooks run once in the fork server.
 - `db/schema.rb` or `db/structure.sql` and `db/migrate/` are global inputs by
   default.
-- bootsnap's cache under `tmp/` is ignored. Milestone 4 must confirm that
-  bootsnap still opens each source file, which is what makes the dependency
-  visible.
 
 ## Known limits and risks
 
@@ -219,7 +225,7 @@ never cause a skip.
    integration, attribution by pid.
 3. **Store and skip logic.** Store trait, filesystem backend, trace records,
    verification, cached result reporting.
-4. **Rails.** Zeitwerk, bootsnap, eager-load detection, schema inputs,
+4. **Rails.** Zeitwerk, disabling bootsnap and eager loading, schema inputs,
    autoload directory handling. Tested against a generated Rails app.
 5. **CI sharing.** Relative-path audit, merge of stores from concurrent runs,
    pruning.

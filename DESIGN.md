@@ -1,0 +1,228 @@
+# lazy-rspec design
+
+lazy-rspec runs only the RSpec files whose inputs have changed. It observes
+every file a spec file touches by tracing system calls, hashes those inputs,
+and stores the result. On the next run, a spec file whose recorded inputs all
+still hash the same is skipped.
+
+Linux only. Requires kernel 5.19 or newer.
+
+## Confirmed decisions
+
+| Decision | Choice |
+|---|---|
+| Dependency observation | seccomp user-notify |
+| Execution model | Boot once, fork one child per spec file |
+| Languages | Rust binary for tracing, hashing and the cache; thin Ruby gem for RSpec integration |
+| Cache | Append-only, mergeable, behind a backend interface |
+| Backends in v1 | Filesystem only (interface must also fit AWS S3 and DynamoDB) |
+| In scope for v1 | Rails support, CI-shareable cache |
+| Out of scope for v1 | Parallel workers, watch mode, S3 and DynamoDB backends, ptrace fallback |
+
+## Background
+
+Dependencies are only known after a spec has run, so a cache key cannot be
+computed up front. This is the "verifying traces" model from *Build Systems à
+la Carte*, also used by ccache's manifest mode and Bazel's discovered inputs:
+store the observed inputs with their hashes, and treat a spec as up to date
+when a stored trace still matches the current tree.
+
+Ruby-level tracking (`Coverage`, `$LOADED_FEATURES`) is not sufficient. It
+misses non-Ruby inputs such as YAML, ERB, fixtures and locale files, and it
+misses load-time-only dependencies (for example a reference to `User::ROLES`
+when another spec already loaded `user.rb`).
+
+Failed lookups are dependencies too. A new file earlier in `$LOAD_PATH`
+changes which file `require` resolves to. A stdlib-only Ruby boot measured
+during research made 3,150 file syscalls, 776 of which returned `ENOENT`.
+
+## Components
+
+### Supervisor (Rust, `lazy-rspec` binary)
+
+- Spawns the Ruby fork server with a seccomp-BPF filter installed using
+  `SECCOMP_FILTER_FLAG_NEW_LISTENER` and
+  `SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV`. The second flag stops Ruby's
+  signals from restarting notifications, and is the reason for the 5.19 floor.
+- The filter returns `SECCOMP_RET_USER_NOTIF` for these syscalls and allows
+  everything else untouched: `open`, `openat`, `openat2`, `stat`, `lstat`,
+  `newfstatat`, `statx`, `access`, `faccessat`, `faccessat2`, `readlink`,
+  `readlinkat`, `execve`, `execveat`.
+- For each notification it reads the path argument from the tracee with
+  `process_vm_readv`, resolves relative paths through `/proc/<pid>/cwd` and
+  `/proc/<pid>/fd/<dirfd>`, records the path against the tracee's pid, and
+  replies with `SECCOMP_USER_NOTIF_FLAG_CONTINUE`.
+- The supervisor never needs the syscall's result. It records only "this path
+  was consulted" and, when the spec finishes, snapshots the path's state.
+- Paths opened for writing or creation are recorded as outputs and excluded
+  from the input set.
+
+### Ruby shim (gem)
+
+- A fork server loads `spec_helper` / `rails_helper` once, then forks one
+  child per spec file. The child loads and runs that one file with RSpec and
+  reports example results to the parent over a pipe.
+- Each child tells the supervisor which spec file it is running, so paths are
+  attributed by pid.
+- The parent aggregates results into normal RSpec formatter output, including
+  cached results for skipped files.
+
+### Path states
+
+Every consulted path is reduced to one state hash:
+
+| State | Hash input |
+|---|---|
+| Absent | constant marker |
+| Regular file | BLAKE3 of contents |
+| Directory opened for listing | BLAKE3 of sorted entry names |
+| Directory only stat'ed | constant "exists" marker |
+| Symlink | target string, and the target is tracked as its own path |
+
+### Input sets
+
+- **Prelude set**: paths consulted while the fork server boots. Shared by
+  every spec file.
+- **Spec set**: paths consulted in the forked child.
+- **Global key**: inputs that are not traced per path. Ruby version,
+  `Gemfile.lock` hash, harness format version, and configured environment
+  variables and extra files (for example `db/schema.rb`).
+- Paths outside the project root (gems, the Ruby install) are not tracked
+  individually. They are covered by the global key. Path gems inside the
+  project root are tracked normally.
+- Configurable ignore list, defaulting to `tmp/`, `log/`, `coverage/` and
+  `.lazy-rspec/`.
+
+### Merkle structure
+
+```
+trace hash
+├── global key
+├── prelude node   = H(sorted (relative path, state hash))   shared object
+└── spec node      = H(sorted (relative path, state hash))
+```
+
+A separate directory Merkle tree over the workspace gives an O(1) "nothing
+changed since the last run" check and narrows change detection to modified
+subtrees.
+
+All keys derive from content and project-relative paths, never timestamps or
+absolute paths. Returning to a previously tested tree state hits the cache,
+and so does a different machine with the same tree.
+
+### Change detection
+
+- `statx` sweep of every path referenced by stored traces.
+- Local stat cache keyed on (inode, size, mtime ns, ctime ns) so unchanged
+  files are not rehashed.
+- Files whose mtime is too close to the time they were hashed are treated as
+  racy and rehashed, as git does.
+- The stat cache is a local, mutable optimisation. It is never shared and does
+  not go through the store interface.
+
+## Cache store
+
+### Interface
+
+The store holds immutable records only. There is no update and no delete in
+the hot path, so concurrent runs merge by set union without locks.
+
+```rust
+trait Store {
+    /// Write only if the key does not exist. Returns whether it was written.
+    fn put_if_absent(&self, key: &Key, bytes: &[u8]) -> Result<bool>;
+    fn get(&self, key: &Key) -> Result<Option<Vec<u8>>>;
+    /// Keys under a prefix, newest first where the backend can order them.
+    fn list(&self, prefix: &Key) -> Result<Vec<Key>>;
+}
+```
+
+### Keys
+
+| Key | Contents |
+|---|---|
+| `traces/<spec key>/<trace hash>` | spec set, prelude node reference, outcome, duration, example results |
+| `sets/<set hash>` | a prelude set, stored once and referenced by many traces |
+
+`spec key` is the hash of the spec file's relative path and the global key.
+Records are zstd-compressed.
+
+### Backend mapping
+
+| Operation | Filesystem (v1) | S3 (later) | DynamoDB (later) |
+|---|---|---|---|
+| `put_if_absent` | write temp file, then `link()` so an existing key wins | `PutObject` with `If-None-Match: *` | `PutItem` with `attribute_not_exists` |
+| `get` | read file | `GetObject` | `GetItem` |
+| `list` | read directory | `ListObjectsV2` by prefix | `Query` on partition key = spec key |
+| Expiry | prune by mtime | lifecycle rule | TTL attribute |
+
+DynamoDB items are limited to 400 KB. Keeping the prelude in a shared `sets/`
+record and compressing traces keeps records small; a record that still
+exceeds the limit will need chunking in that backend.
+
+The filesystem backend lives in `.lazy-rspec/store/`. Because records are
+immutable and content-addressed, restoring it from a CI cache and merging
+directories from concurrent jobs is a plain file copy.
+
+## Run flow
+
+1. Compute the global key and sweep the tree with `statx`.
+2. For each selected spec file, list its traces and verify them newest first.
+   A trace matches when every recorded path has the same state hash now.
+3. A spec file with a matching trace whose outcome is "passed" is skipped and
+   its cached result is reported.
+4. Remaining spec files run under tracing in the fork server.
+5. After each spec file, snapshot the state of its consulted paths and write a
+   new trace record.
+
+Failed spec files are always re-run. Their traces are stored for reporting but
+never cause a skip.
+
+## Rails support
+
+- Recording requires `config.eager_load = false`. With eager loading every app
+  file is consulted at boot, lands in the prelude, and any change invalidates
+  every spec. The harness detects eager loading and refuses to record.
+- ActiveRecord connections are re-established in each forked child.
+- `before(:suite)` hooks run once in the fork server.
+- `db/schema.rb` or `db/structure.sql` and `db/migrate/` are global inputs by
+  default.
+- bootsnap's cache under `tmp/` is ignored. Milestone 4 must confirm that
+  bootsnap still opens each source file, which is what makes the dependency
+  visible.
+
+## Known limits and risks
+
+- **Untraced inputs.** Database contents, network responses, time and random
+  seeds are not observed. Specs that depend on them can be wrongly skipped.
+  A per-file opt-out marks a spec as never cacheable.
+- **Zeitwerk directory listings.** Zeitwerk lists autoload directories at
+  boot, so adding a file to `app/models/` changes a prelude listing hash and
+  invalidates everything. This is correct but imprecise. Planned mitigation,
+  to be validated in milestone 4: for configured autoload directories, ignore
+  the listing and rely on per-file dependencies. Deletions and renames are
+  still caught, because the specs that loaded the file depend on it. The
+  accepted gap is a newly added file that shadows a constant.
+- **Isolation differs from plain `rspec`.** Global state no longer leaks
+  between spec files, which can expose or hide order-dependent tests.
+- **Sandboxes.** seccomp user-notify does not work under some sandboxes such
+  as gVisor. There is no fallback in v1; the harness will fail with a clear
+  message.
+- **Only one seccomp listener** may exist in a filter chain. Running inside
+  another tool that already uses user-notify will fail.
+
+## Milestones
+
+1. **Tracer.** Supervisor, seccomp filter, path resolution, path-state
+   hashing, stat cache. Tested against small C and Ruby programs.
+2. **Fork server.** Ruby gem, per-file forking, result pipe, RSpec formatter
+   integration, attribution by pid.
+3. **Store and skip logic.** Store trait, filesystem backend, trace records,
+   verification, cached result reporting.
+4. **Rails.** Zeitwerk, bootsnap, eager-load detection, schema inputs,
+   autoload directory handling. Tested against a generated Rails app.
+5. **CI sharing.** Relative-path audit, merge of stores from concurrent runs,
+   pruning.
+6. **Soundness suite and benchmarks.** Mutate, add, delete and rename files
+   and assert exactly the affected spec files re-run. Measure tracing
+   overhead and no-change run time.

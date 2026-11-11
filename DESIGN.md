@@ -78,6 +78,10 @@ are ordered with respect to real file accesses:
   path states are snapshotted at that point.
 - Accesses outside any labelled scope belong to the root scope, which becomes
   the prelude set.
+- Probing `/.lazy-rspec/mark/prelude-end` snapshots the root scope and stops
+  recording it. The fork server sends this once boot and `before(:suite)`
+  hooks are done. Without it, source files the parent reads to print a
+  failure message would count as inputs of every spec.
 
 A process seen for the first time is placed in the scope of its nearest
 ancestor, found through `/proc/<pid>/status`. The supervisor holds
@@ -86,13 +90,32 @@ once the task is gone, so a reused pid is never mistaken for the old task.
 
 ### Ruby shim (gem)
 
-- A fork server loads `spec_helper` / `rails_helper` once, then forks one
-  child per spec file. The child loads and runs that one file with RSpec and
-  reports example results to the parent over a pipe.
-- Each child tells the supervisor which spec file it is running, so paths are
-  attributed by pid.
-- The parent aggregates results into normal RSpec formatter output, including
-  cached results for skipped files.
+- `lazy-rspec-runner` accepts `rspec`'s arguments. It applies the RSpec
+  configuration, loads `rails_helper` or `spec_helper` once (override with
+  `LAZY_RSPEC_PRELOAD`), runs `before(:suite)` hooks, then forks one child per
+  spec file.
+- The child opens its scope, loads the one spec file and runs its groups with
+  a reporter that serialises every event (group and example start and finish,
+  messages, deprecations, errors outside examples) into plain data and writes
+  it to a pipe.
+- The parent rebuilds stand-in example, group and exception objects from that
+  data and feeds them to RSpec's real reporter, so any formatter works
+  unchanged. The same plain data is what the result cache will store, so a
+  skipped file's cached result can be replayed through the same path.
+- The parent closes the scope after reaping the child.
+
+Differences from plain `rspec`:
+
+- A spec file that fails to load is reported as an error and the remaining
+  files still run. `rspec` aborts the whole run.
+- Filters that depend on other files do not cross file boundaries. A focused
+  example (`fit`) restricts only its own file.
+- `example_status_persistence_file_path`, and with it `--only-failures` and
+  `--next-failure`, is not supported yet.
+- Children exit without running `at_exit` handlers, because the handlers they
+  inherit belong to the parent.
+- With random ordering, files are shuffled by the seed and examples are
+  shuffled within each file; examples from different files never interleave.
 
 ### Path states
 
@@ -101,10 +124,19 @@ Every consulted path is reduced to one state hash:
 | State | Hash input |
 |---|---|
 | Absent | constant marker |
-| Regular file | BLAKE3 of contents |
+| Regular file that was opened or executed | BLAKE3 of contents |
+| Regular file that was only stat'ed | constant "file exists" marker |
 | Directory opened for listing | BLAKE3 of sorted entry names |
-| Directory only stat'ed | constant "exists" marker |
+| Directory only stat'ed | constant "directory exists" marker |
 | Symlink | target string, and the target is tracked as its own path |
+
+A file that is only stat'ed contributes its existence and type, not its
+contents. Globbing for spec files and Zeitwerk's directory scans stat every
+file they pass; hashing contents there would make any edit invalidate every
+spec. The cost is that a spec which depends on a file's size or mtime without
+reading it is not invalidated when those change. Opening a path with
+`O_DIRECTORY`, which Ruby's glob does to every entry, counts as a listing of a
+directory and as an existence check of anything else.
 
 ### Input sets
 
@@ -248,7 +280,7 @@ never cause a skip.
 
 1. **Tracer (done).** Supervisor, seccomp filter, path resolution, path-state
    hashing, stat cache. Tested against small C and Ruby programs.
-2. **Fork server.** Ruby gem, per-file forking, result pipe, RSpec formatter
+2. **Fork server (done).** Ruby gem, per-file forking, result pipe, RSpec formatter
    integration, attribution by pid.
 3. **Store and skip logic.** Store trait, filesystem backend, trace records,
    verification, cached result reporting.

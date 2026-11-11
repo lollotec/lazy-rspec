@@ -8,11 +8,12 @@
 //! probing `/.lazy-rspec/mark/end/<label>`. The markers travel through the
 //! same notification stream as real file accesses, so they are ordered with
 //! respect to them. Everything outside a labelled scope belongs to the root
-//! scope, whose label is empty.
+//! scope, whose label is empty. Probing `/.lazy-rspec/mark/prelude-end`
+//! closes the root scope early; later root accesses are not recorded.
 
 use crate::paths::{normalize, Policy};
-use crate::seccomp::{self, Access, Notif, Traced};
-use crate::state::{hex, set_hash, state_of, State};
+use crate::seccomp::{self, Access as SyscallAccess, Notif, Traced};
+use crate::state::{hex, set_hash, state_of, Access, State};
 use crate::statcache::StatCache;
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -25,6 +26,8 @@ pub const F_PROBE: u8 = 1;
 pub const F_READ: u8 = 2;
 pub const F_WRITE: u8 = 4;
 pub const F_EXEC: u8 = 8;
+/// Opened with O_DIRECTORY: its entries may be read, its contents may not.
+pub const F_LIST: u8 = 16;
 
 const ROOT_SCOPE: u32 = 0;
 const MAX_TASKS: usize = 4096;
@@ -36,6 +39,8 @@ pub struct Stats {
     pub recorded: u64,
     pub outside_root: u64,
     pub ignored: u64,
+    /// Accesses by the root scope after it was closed by `prelude-end`.
+    pub after_prelude: u64,
     /// Notifications whose path could not be read or resolved. Each one is a
     /// dependency the trace may be missing.
     pub unreadable: u64,
@@ -146,14 +151,14 @@ impl<'a, W: Write> Tracer<'a, W> {
             return self.handle_mark(n, mark);
         }
         let flag = match spec.access {
-            Access::Probe => F_PROBE,
-            Access::Exec => F_EXEC,
-            Access::Create => F_WRITE,
-            Access::OpenFlags(i) => match open_flag(args[i]) {
+            SyscallAccess::Probe => F_PROBE,
+            SyscallAccess::Exec => F_EXEC,
+            SyscallAccess::Create => F_WRITE,
+            SyscallAccess::OpenFlags(i) => match open_flag(args[i]) {
                 Some(f) => f,
                 None => return Ok(()),
             },
-            Access::OpenHow(i) => match read_u64(tid, args[i]).and_then(open_flag) {
+            SyscallAccess::OpenHow(i) => match read_u64(tid, args[i]).and_then(open_flag) {
                 Some(f) => f,
                 None => return Ok(()),
             },
@@ -189,9 +194,12 @@ impl<'a, W: Write> Tracer<'a, W> {
             self.stats.ignored += 1;
             return Ok(());
         }
-        self.stats.recorded += 1;
-        if let Some(s) = self.scopes.get_mut(&scope) {
-            *s.paths.entry(rel).or_insert(0) |= flag;
+        match self.scopes.get_mut(&scope) {
+            Some(s) => {
+                self.stats.recorded += 1;
+                *s.paths.entry(rel).or_insert(0) |= flag;
+            }
+            None => self.stats.after_prelude += 1,
         }
         Ok(())
     }
@@ -210,6 +218,11 @@ impl<'a, W: Write> Tracer<'a, W> {
             for t in self.tasks.values_mut().filter(|t| t.tgid == tgid) {
                 t.scope = id;
             }
+        } else if mark == b"prelude-end" {
+            // Boot is over. What the root process reads from here on, such
+            // as source lines for a failure message, is not an input to any
+            // spec, so the root scope is snapshotted now and then dropped.
+            self.close_scope(ROOT_SCOPE)?;
         } else if let Some(label) = mark.strip_prefix(b"end/") {
             let found = self.open.iter().rposition(|id| self.scopes[id].label == label);
             if let Some(pos) = found {
@@ -294,7 +307,11 @@ impl<'a, W: Write> Tracer<'a, W> {
                 outputs.push(path);
                 continue;
             }
-            let state = state_of(self.policy, self.cache, &path, f & F_READ != 0);
+            let access = Access {
+                contents: f & (F_READ | F_EXEC) != 0,
+                listing: f & (F_READ | F_LIST) != 0,
+            };
+            let state = state_of(self.policy, self.cache, &path, access);
             inputs.push((path, state));
             flags.push(f);
         }
@@ -337,12 +354,18 @@ fn open_flag(flags: u64) -> Option<u8> {
     if flags & libc::O_PATH != 0 {
         return Some(F_PROBE);
     }
+    // Ruby's glob opens every entry with O_DIRECTORY to find out whether it
+    // is a directory. On a regular file that fails and reveals nothing about
+    // the contents.
+    if flags & libc::O_DIRECTORY != 0 {
+        return Some(F_LIST);
+    }
     Some(F_READ)
 }
 
 fn flag_letters(f: u8) -> String {
     let mut s = String::new();
-    for (bit, c) in [(F_READ, 'r'), (F_PROBE, 'p'), (F_EXEC, 'x')] {
+    for (bit, c) in [(F_READ, 'r'), (F_LIST, 'l'), (F_PROBE, 'p'), (F_EXEC, 'x')] {
         if f & bit != 0 {
             s.push(c);
         }
@@ -456,7 +479,7 @@ mod tests {
     #[test]
     fn classifies_open_flags() {
         assert_eq!(open_flag(libc::O_RDONLY as u64), Some(F_READ));
-        assert_eq!(open_flag((libc::O_RDONLY | libc::O_DIRECTORY) as u64), Some(F_READ));
+        assert_eq!(open_flag((libc::O_RDONLY | libc::O_DIRECTORY) as u64), Some(F_LIST));
         assert_eq!(open_flag(libc::O_WRONLY as u64), Some(F_WRITE));
         assert_eq!(open_flag((libc::O_RDONLY | libc::O_CREAT) as u64), Some(F_WRITE));
         assert_eq!(open_flag(libc::O_PATH as u64), Some(F_PROBE));

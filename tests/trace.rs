@@ -118,11 +118,28 @@ fn set_hash_changes_exactly_when_an_input_changes() {
     std::fs::write(dir.join("missing"), "").unwrap();
     let (_, appeared) = trace(&dir, &cmd);
     assert_ne!(edited[""].set_hash, appeared[""].set_hash, "a failed lookup now succeeds");
-    assert_eq!(kind(&appeared[""], "missing"), "file");
+    assert_eq!(kind(&appeared[""], "missing"), "file-exists");
+
+    // The file is only tested for existence, so its contents do not matter.
+    std::fs::write(dir.join("missing"), "contents").unwrap();
+    let (_, rewritten) = trace(&dir, &cmd);
+    assert_eq!(appeared[""].set_hash, rewritten[""].set_hash);
 
     std::fs::write(dir.join("sub/new"), "").unwrap();
     let (_, listed) = trace(&dir, &cmd);
     assert_ne!(appeared[""].set_hash, listed[""].set_hash, "a listed directory gained an entry");
+}
+
+#[test]
+fn the_root_scope_stops_recording_at_prelude_end() {
+    let dir = project("prelude", &[("boot.txt", "b"), ("later.txt", "l"), ("child.txt", "c")]);
+    let script = "cat boot.txt; test -e /.lazy-rspec/mark/prelude-end; cat later.txt; \
+                  (test -e /.lazy-rspec/mark/begin/one; cat child.txt); \
+                  test -e /.lazy-rspec/mark/end/one";
+    let (_, report) = trace(&dir, &["sh", "-c", script]);
+    assert_eq!(kind(&report[""], "boot.txt"), "file");
+    assert!(!report[""].inputs.contains_key("later.txt"));
+    assert_eq!(kind(&report["one"], "child.txt"), "file", "scopes still work afterwards");
 }
 
 #[test]
@@ -285,4 +302,84 @@ fn reports_a_command_that_cannot_be_run() {
     let dir = project("missing-cmd", &[]);
     let (code, _) = trace(&dir, &["/definitely/not/a/command"]);
     assert_eq!(code, 127);
+}
+
+#[test]
+fn attributes_rspec_files_run_by_the_fork_server() {
+    let have_rspec = Command::new("ruby")
+        .args(["-e", "require 'rspec/core'"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !have_rspec {
+        eprintln!("skipping: no ruby with rspec-core");
+        return;
+    }
+    let files = [
+        ("lib/calc.rb", "class Calc; def add(a, b) = a + b; end\n"),
+        ("lib/greeter.rb", "class Greeter; def hi = File.read('config/greeting.txt').strip; end\n"),
+        ("config/greeting.txt", "hello\n"),
+        ("spec/spec_helper.rb", "$LOAD_PATH.unshift File.expand_path('../lib', __dir__)\nrequire 'shared_setup'\n"),
+        ("lib/shared_setup.rb", "SETUP = true\n"),
+        (
+            "spec/calc_spec.rb",
+            "require 'spec_helper'\nrequire 'calc'\nRSpec.describe(Calc) { it('adds') { expect(Calc.new.add(1, 2)).to eq(3) } }\n",
+        ),
+        (
+            "spec/greeter_spec.rb",
+            "require 'spec_helper'\nrequire 'greeter'\nRSpec.describe(Greeter) { it('greets') { expect(Greeter.new.hi).to eq('hello') } }\n",
+        ),
+    ];
+    let dir = project("rspec", &files);
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let lib = format!("-I{}", repo.join("lib").display());
+    let runner = repo.join("exe/lazy-rspec-runner");
+    let cmd = ["ruby", &lib, runner.to_str().unwrap(), "--order", "defined"];
+
+    let (code, first) = trace(&dir, &cmd);
+    assert_eq!(code, 0, "the suite passes");
+
+    let prelude = &first[""];
+    assert_eq!(kind(prelude, "spec/spec_helper.rb"), "file");
+    assert_eq!(kind(prelude, "lib/shared_setup.rb"), "file");
+    assert_eq!(kind(prelude, "spec"), "dir", "the spec directory is globbed for files");
+    for p in ["lib/calc.rb", "lib/greeter.rb", "config/greeting.txt"] {
+        assert!(!prelude.inputs.contains_key(p), "{p} must not be in the prelude");
+    }
+    // Globbing for spec files learns that each one exists, not what it says.
+    assert_eq!(kind(prelude, "spec/calc_spec.rb"), "file-exists");
+
+    let calc = &first["spec/calc_spec.rb"];
+    assert_eq!(kind(calc, "spec/calc_spec.rb"), "file");
+    assert_eq!(kind(calc, "lib/calc.rb"), "file");
+    assert!(!calc.inputs.contains_key("lib/greeter.rb"));
+    assert!(!calc.inputs.contains_key("config/greeting.txt"));
+
+    let greeter = &first["spec/greeter_spec.rb"];
+    assert_eq!(kind(greeter, "lib/greeter.rb"), "file");
+    assert_eq!(kind(greeter, "config/greeting.txt"), "file", "a non-Ruby input read at run time");
+    assert!(!greeter.inputs.contains_key("lib/calc.rb"));
+
+    // A data file read by one spec invalidates only that spec. The suite now
+    // fails, and the trace is still complete.
+    std::fs::write(dir.join("config/greeting.txt"), "goodbye\n").unwrap();
+    let (code, second) = trace(&dir, &cmd);
+    assert_eq!(code, 1);
+    assert_ne!(first["spec/greeter_spec.rb"].set_hash, second["spec/greeter_spec.rb"].set_hash);
+    assert_eq!(first["spec/calc_spec.rb"].set_hash, second["spec/calc_spec.rb"].set_hash);
+    assert_eq!(first[""].set_hash, second[""].set_hash);
+
+    // Editing a spec file invalidates that file, not the prelude that globbed it.
+    let edited = "require 'spec_helper'\nrequire 'calc'\nRSpec.describe(Calc) { it('still adds') { expect(Calc.new.add(2, 2)).to eq(4) } }\n";
+    std::fs::write(dir.join("spec/calc_spec.rb"), edited).unwrap();
+    let (_, edited_run) = trace(&dir, &cmd);
+    assert_ne!(second["spec/calc_spec.rb"].set_hash, edited_run["spec/calc_spec.rb"].set_hash);
+    assert_eq!(second[""].set_hash, edited_run[""].set_hash);
+    let second = edited_run;
+
+    // A file loaded by the helper is shared: it changes the prelude only.
+    std::fs::write(dir.join("lib/shared_setup.rb"), "SETUP = :changed\n").unwrap();
+    let (_, third) = trace(&dir, &cmd);
+    assert_ne!(second[""].set_hash, third[""].set_hash);
+    assert_eq!(second["spec/calc_spec.rb"].set_hash, third["spec/calc_spec.rb"].set_hash);
 }

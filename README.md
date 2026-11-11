@@ -9,8 +9,9 @@ Linux only (x86_64 and aarch64), kernel 5.19 or newer. See
 
 ## Status
 
-Milestone 1 of 6 is implemented: the tracer. RSpec integration, the result
-cache and spec skipping are not built yet.
+Milestones 1 and 2 of 6 are implemented: the tracer and the RSpec fork
+server. The result cache and spec skipping are not built yet, so every spec
+file still runs every time.
 
 ## Build and test
 
@@ -22,8 +23,30 @@ cargo build --release
 cargo test
 ```
 
-The end-to-end tests need `cc` and `ruby` on `PATH` and skip the cases that
-use them when they are missing.
+```bash
+bundle exec rspec
+```
+
+The Rust end-to-end tests need `cc` and `ruby` (with `rspec-core`) on `PATH`
+and skip the cases that use them when they are missing.
+
+## Running specs through the fork server
+
+`lazy-rspec-runner` takes the same arguments as `rspec`. It boots the spec
+helper once and runs each spec file in its own forked process:
+
+```bash
+ruby -Ilib exe/lazy-rspec-runner spec/models --format documentation
+```
+
+Run it under the tracer to see which files each spec file depends on:
+
+```bash
+target/release/lazy-rspec trace --stats -- ruby -Ilib exe/lazy-rspec-runner
+```
+
+The report then has one scope per spec file, plus the root scope holding
+everything read while booting.
 
 ## Tracing a command
 
@@ -40,9 +63,10 @@ This runs the command, exits with its status, and writes a report to
 | `P` | state kind, state digest, access flags, project-relative path |
 | `O` | path the scope wrote to; outputs are not inputs |
 
-State kinds are `absent`, `file`, `dir` (entries were read), `dir-exists`,
-`other` and `error`. Access flags are `r` (opened for reading), `p` (stat,
-access or readlink) and `x` (executed).
+State kinds are `absent`, `file` (contents hashed), `file-exists`, `dir`
+(entries hashed), `dir-exists`, `other` and `error`. Access flags are `r`
+(opened for reading), `l` (opened as a directory), `p` (stat, access or
+readlink) and `x` (executed).
 
 A traced process starts a scope for itself and its children by probing a
 marker path, and ends it the same way:

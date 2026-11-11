@@ -10,6 +10,9 @@ use std::os::unix::ffi::OsStrExt;
 pub enum Kind {
     Absent,
     File,
+    /// Regular file that was only checked for existence. Its contents were
+    /// never read, so a change to them cannot affect the observer.
+    FileExists,
     /// Directory whose entries were read.
     DirListing,
     /// Directory that was only checked for existence.
@@ -25,6 +28,7 @@ impl Kind {
         match self {
             Kind::Absent => "absent",
             Kind::File => "file",
+            Kind::FileExists => "file-exists",
             Kind::DirListing => "dir",
             Kind::DirExists => "dir-exists",
             Kind::Other => "other",
@@ -49,22 +53,30 @@ impl State {
     }
 }
 
-/// State of project-relative path `rel`. `listed` says whether a directory
-/// at this path had its entries read, as opposed to only being stat'ed.
-pub fn state_of(policy: &Policy, cache: &mut StatCache, rel: &[u8], listed: bool) -> State {
+/// How much of a path a scope looked at, beyond its existence and type.
+#[derive(Clone, Copy)]
+pub struct Access {
+    /// A regular file here may have had its contents read.
+    pub contents: bool,
+    /// A directory here may have had its entries read.
+    pub listing: bool,
+}
+
+/// State of project-relative path `rel` as seen through `access`.
+pub fn state_of(policy: &Policy, cache: &mut StatCache, rel: &[u8], access: Access) -> State {
     let abs = policy.absolute(rel);
     let lmeta = match std::fs::symlink_metadata(&abs) {
         Ok(m) => m,
         Err(e) => return State::bare(missing_or_error(&e)),
     };
     if !lmeta.file_type().is_symlink() {
-        return state_of_target(policy, cache, rel, &lmeta, listed);
+        return state_of_target(policy, cache, rel, &lmeta, access);
     }
     // A symlink's state is its target string combined with the state of
     // whatever it resolves to.
     let target = std::fs::read_link(&abs).unwrap_or_default();
     let inner = match std::fs::metadata(&abs) {
-        Ok(m) => state_of_target(policy, cache, rel, &m, listed),
+        Ok(m) => state_of_target(policy, cache, rel, &m, access),
         Err(e) => State::bare(missing_or_error(&e)),
     };
     let mut h = blake3::Hasher::new();
@@ -88,11 +100,11 @@ fn state_of_target(
     cache: &mut StatCache,
     rel: &[u8],
     meta: &std::fs::Metadata,
-    listed: bool,
+    access: Access,
 ) -> State {
     let abs = policy.absolute(rel);
     if meta.is_dir() {
-        if !listed {
+        if !access.listing {
             return State::bare(Kind::DirExists);
         }
         return match hash_listing(policy, rel) {
@@ -102,6 +114,9 @@ fn state_of_target(
     }
     if !meta.is_file() {
         return State::bare(Kind::Other);
+    }
+    if !access.contents {
+        return State::bare(Kind::FileExists);
     }
     let stamp = Stamp::of(meta);
     if let Some(digest) = cache.lookup(rel, &stamp) {

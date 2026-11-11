@@ -177,11 +177,12 @@ fn run() -> Result<i32, String> {
     if opts.stats {
         eprintln!(
             "lazy-rspec: {} notifications, {} recorded, {} outside root, {} ignored, \
-             {} unresolved; {} files hashed, {} from stat cache; {:.3}s",
+             {} after prelude, {} unresolved; {} files hashed, {} from stat cache; {:.3}s",
             stats.notifications,
             stats.recorded,
             stats.outside_root,
             stats.ignored,
+            stats.after_prelude,
             stats.unreadable,
             cache.misses,
             cache.hits,

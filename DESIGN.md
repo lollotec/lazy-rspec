@@ -56,7 +56,9 @@ during research made 3,150 file syscalls, 776 of which returned `ENOENT`.
 - The supervisor never needs the syscall's result. It records only "this path
   was consulted" and, when the spec finishes, snapshots the path's state.
 - Paths opened for writing or creation are recorded as outputs and excluded
-  from the input set.
+  from the input set, unless the scope read their contents first. A path that
+  is read and then written is an input the scope changed itself; a run like
+  that is never cached.
 
 - Calls that carry `AT_EMPTY_PATH` (how glibc implements `fstat`) name a file
   descriptor, not a path. The filter allows them in the kernel without a
@@ -78,6 +80,14 @@ are ordered with respect to real file accesses:
   path states are snapshotted at that point.
 - Accesses outside any labelled scope belong to the root scope, which becomes
   the prelude set.
+- Probing `/.lazy-rspec/mark/root-pause` and `root-resume` suspends recording
+  of the root scope. The fork server wraps its search for spec files in
+  these, because which files were selected is not an input to any one of
+  them. Without this, adding a spec file would change a directory listing in
+  the prelude and re-run everything.
+- Any other marker is passed to the supervisor's cache logic. The probing
+  process stays blocked in its syscall until the supervisor has handled the
+  marker, so a marker is a synchronous call into the supervisor.
 - Probing `/.lazy-rspec/mark/prelude-end` snapshots the root scope and stops
   recording it. The fork server sends this once boot and `before(:suite)`
   hooks are done. Without it, source files the parent reads to print a
@@ -144,8 +154,8 @@ directory and as an existence check of anything else.
   every spec file.
 - **Spec set**: paths consulted in the forked child.
 - **Global key**: inputs that are not traced per path. Ruby version,
-  `Gemfile.lock` hash, harness format version, and configured environment
-  variables and extra files (for example `db/schema.rb`).
+  `Gemfile.lock` hash, harness format version, and the files and environment
+  variables named with `--global-file` and `--global-env`.
 - Paths outside the project root (gems, the Ruby install) are not tracked
   individually. They are covered by the global key. Path gems inside the
   project root are tracked normally.
@@ -201,11 +211,16 @@ trait Store {
 
 | Key | Contents |
 |---|---|
-| `traces/<spec key>/<trace hash>` | spec set, prelude node reference, outcome, duration, example results |
+| `traces/<spec key>/<trace hash>` | prelude set hash, spec set entries, creation time, cached result |
 | `sets/<set hash>` | a prelude set, stored once and referenced by many traces |
 
-`spec key` is the hash of the spec file's relative path and the global key.
-Records are zstd-compressed.
+- `spec key` is the hash of the global key and the spec file's relative path.
+- `trace hash` is the hash of the prelude set hash and the spec set hash.
+- The cached result is the runner's serialised reporter events, opaque to the
+  supervisor.
+- Records are zstd-compressed.
+- Only passing runs are stored. A stored failure could never justify a skip,
+  so it would be dead weight.
 
 ### Backend mapping
 
@@ -226,17 +241,39 @@ directories from concurrent jobs is a plain file copy.
 
 ## Run flow
 
-1. Compute the global key and sweep the tree with `statx`.
-2. For each selected spec file, list its traces and verify them newest first.
-   A trace matches when every recorded path has the same state hash now.
-3. A spec file with a matching trace whose outcome is "passed" is skipped and
-   its cached result is reported.
-4. Remaining spec files run under tracing in the fork server.
-5. After each spec file, snapshot the state of its consulted paths and write a
-   new trace record.
+`lazy-rspec run -- RSPEC_ARGS` starts the fork server under the tracer. The
+two talk through files in a private run directory, `.lazy-rspec/run-<pid>/`,
+and marker probes.
 
-Failed spec files are always re-run. Their traces are stored for reporting but
-never cause a skip.
+1. The runner applies the RSpec configuration and works out the list of spec
+   files, without loading the app.
+2. **Plan.** The runner writes the list and probes the `plan` marker. For each
+   file the supervisor tries its stored traces, newest first, at most 16. A
+   trace matches when every path in its prelude set and its spec set has the
+   same state now. Path states are computed once per run and shared between
+   traces. For each match the supervisor hands the cached result back.
+3. If every file matched, the runner never loads the spec helper. It replays
+   the cached results through RSpec's reporter and exits.
+4. Otherwise it loads the helper, runs `before(:suite)` hooks and sends
+   `prelude-end`. Then, in order, it replays each matched file and forks a
+   child for each unmatched one.
+5. When a child finishes, the runner writes its result and sends the end
+   marker. If the file passed, the supervisor stores a trace.
+
+A result is not stored when:
+
+- the file failed, crashed or did not run in full (`--fail-fast`, interrupt);
+- example filters are active (`file:line`, `--tag`, `-e`, focus) or the run is
+  a `--dry-run`. Such runs are not served from the cache either, since a
+  cached result always describes the whole file;
+- an input changed on disk after the scope first looked at it. Each path's
+  first access is timestamped with the kernel's coarse clock, the same clock
+  it stamps files with, and compared with the file's ctime when the scope
+  closes;
+- any file access could not be resolved to a path.
+
+The supervisor prints one summary line to stderr, leaving the formatter's
+output on stdout untouched.
 
 ## Rails support
 
@@ -282,7 +319,7 @@ never cause a skip.
    hashing, stat cache. Tested against small C and Ruby programs.
 2. **Fork server (done).** Ruby gem, per-file forking, result pipe, RSpec formatter
    integration, attribution by pid.
-3. **Store and skip logic.** Store trait, filesystem backend, trace records,
+3. **Store and skip logic (done).** Store trait, filesystem backend, trace records,
    verification, cached result reporting.
 4. **Rails.** Zeitwerk, disabling bootsnap and eager loading, schema inputs,
    autoload directory handling. Tested against a generated Rails app.

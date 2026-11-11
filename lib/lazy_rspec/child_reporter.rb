@@ -66,8 +66,9 @@ module LazyRspec
       limit == true ? @failures >= 1 : @failures >= limit
     end
 
-    def done(success)
-      send_frame(:done, success)
+    # `cacheable` is false when the file did not run in full.
+    def done(success, cacheable)
+      send_frame(:done, success, cacheable)
       @io.flush
     end
 

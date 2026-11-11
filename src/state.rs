@@ -8,19 +8,19 @@ use std::os::unix::ffi::OsStrExt;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
-    Absent,
-    File,
+    Absent = 0,
+    File = 1,
     /// Regular file that was only checked for existence. Its contents were
     /// never read, so a change to them cannot affect the observer.
-    FileExists,
+    FileExists = 2,
     /// Directory whose entries were read.
-    DirListing,
+    DirListing = 3,
     /// Directory that was only checked for existence.
-    DirExists,
+    DirExists = 4,
     /// Device, socket, FIFO: present, contents not hashed.
-    Other,
+    Other = 5,
     /// Present but unreadable.
-    Error,
+    Error = 6,
 }
 
 impl Kind {
@@ -36,8 +36,20 @@ impl Kind {
         }
     }
 
-    fn tag(self) -> u8 {
+    /// Stable numeric form, used in hashes and stored records.
+    pub fn tag(self) -> u8 {
         self as u8
+    }
+
+    pub fn from_tag(tag: u8) -> Option<Kind> {
+        use Kind::*;
+        [Absent, File, FileExists, DirListing, DirExists, Other, Error].into_iter().find(|k| k.tag() == tag)
+    }
+
+    /// The access that produces this kind of state, for re-checking a
+    /// recorded path against the current tree.
+    pub fn access(self) -> Access {
+        Access { contents: self == Kind::File, listing: self == Kind::DirListing }
     }
 }
 
@@ -54,7 +66,7 @@ impl State {
 }
 
 /// How much of a path a scope looked at, beyond its existence and type.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Access {
     /// A regular file here may have had its contents read.
     pub contents: bool,

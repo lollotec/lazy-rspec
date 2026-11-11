@@ -9,9 +9,41 @@ Linux only (x86_64 and aarch64), kernel 5.19 or newer. See
 
 ## Status
 
-Milestones 1 and 2 of 6 are implemented: the tracer and the RSpec fork
-server. The result cache and spec skipping are not built yet, so every spec
-file still runs every time.
+Milestones 1 to 3 of 6 are implemented: the tracer, the RSpec fork server and
+the result cache. Plain Ruby projects work end to end. Rails support, cache
+sharing between machines, and packaging the binary with the gem are not built
+yet.
+
+## Usage
+
+```bash
+lazy-rspec run -- spec/models --format documentation
+```
+
+Everything after `--` is passed to RSpec. The first run executes every spec
+file and records what each one read. Later runs skip any spec file whose
+recorded inputs are unchanged and replay its cached result through the
+formatter, so the output is the same as a full run. If nothing changed, the
+app is never booted.
+
+A summary goes to stderr:
+
+```
+lazy-rspec: 212 spec files: 209 unchanged and replayed from cache, 3 run
+```
+
+Until the binary ships with the gem, tell it how to start the fork server:
+
+```bash
+target/release/lazy-rspec run --runner "ruby -I/path/to/lazy-rspec/lib /path/to/lazy-rspec/exe/lazy-rspec-runner" -- spec
+```
+
+What is never cached: failing files, runs with example filters (`file:line`,
+`--tag`, focus), and files that modify their own inputs. Inputs the tracer
+cannot see, such as database contents, network responses and the clock, do
+not invalidate anything; name extra files and environment variables with
+`--global-file` and `--global-env`. The cache lives in `.lazy-rspec/`; delete
+it to start over.
 
 ## Build and test
 
@@ -48,13 +80,15 @@ target/release/lazy-rspec trace --stats -- ruby -Ilib exe/lazy-rspec-runner
 The report then has one scope per spec file, plus the root scope holding
 everything read while booting.
 
-## Tracing a command
+## Inspecting dependencies
+
+`trace` runs any command and reports what it read, without caching anything:
 
 ```bash
 target/release/lazy-rspec trace --stats -- ruby main.rb
 ```
 
-This runs the command, exits with its status, and writes a report to
+It runs the command, exits with its status, and writes a report to
 `.lazy-rspec/last-trace`. The report is tab-separated:
 
 | Line | Fields |

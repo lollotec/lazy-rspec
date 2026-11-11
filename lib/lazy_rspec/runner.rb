@@ -4,6 +4,7 @@ require "rspec/core"
 require "lazy_rspec"
 require "lazy_rspec/child_reporter"
 require "lazy_rspec/replay"
+require "lazy_rspec/session"
 
 module LazyRspec
   # Loads the spec helper once, then runs every spec file in its own forked
@@ -20,6 +21,7 @@ module LazyRspec
       @world = RSpec.world
       @root = Dir.pwd
       @interrupted = false
+      @session = Session.current
     end
 
     # Returns the process exit status.
@@ -30,13 +32,22 @@ module LazyRspec
       return RSpec::Core::Runner.run(argv, @err, @out) if options.options[:runner]
 
       configure(options)
-      preload unless quitting?
       return @config.reporter.exit_early(exit_code(false)) if quitting?
 
+      # Which files were selected is not an input to any one of them.
+      LazyRspec.mark("root-pause")
       files = spec_files
+      LazyRspec.mark("root-resume")
+      cached = @session ? @session.plan(files.map { |f| relative(f) }, uncacheable_reason) : {}
+      everything_cached = !files.empty? && files.all? { |f| cached.key?(relative(f)) }
+
+      # With every result in hand there is nothing to boot the app for.
+      preload unless everything_cached
+      return @config.reporter.exit_early(exit_code(false)) if quitting?
+
       trap_interrupt
       passed = @config.reporter.report(0) do |reporter|
-        @config.with_suite_hooks do
+        with_suite_hooks_unless(everything_cached) do
           # Boot and before(:suite) hooks are done. Nothing this process
           # reads from now on can influence a spec file.
           LazyRspec.mark("prelude-end")
@@ -44,7 +55,8 @@ module LazyRspec
           files.each do |file|
             break if quitting? || reporter.fail_fast_limit_met?
 
-            results << run_file(file, reporter)
+            frames = cached[relative(file)]
+            results << (frames ? replay(frames, reporter) : run_file(file, reporter))
           end
           results.all?
         end
@@ -88,6 +100,30 @@ module LazyRspec
       files
     end
 
+    def with_suite_hooks_unless(skip, &block)
+      skip ? block.call : @config.with_suite_hooks(&block)
+    end
+
+    # Only a file that runs in full, for real, has a result worth keeping.
+    def uncacheable_reason
+      return "--dry-run" if @config.dry_run?
+      return "example filters are active" unless unfiltered?
+
+      nil
+    end
+
+    def unfiltered?
+      manager = @config.filter_manager
+      manager.inclusions.rules.empty? && manager.exclusions.rules.empty?
+    end
+
+    # Feed a cached result to the reporter. Only passing files are cached.
+    def replay(frames, reporter)
+      player = Replay::Player.new(reporter)
+      frames.each { |frame| player.apply(frame) }
+      true
+    end
+
     def run_file(file, reporter)
       label = relative(file)
       flush_streams
@@ -102,16 +138,20 @@ module LazyRspec
       writer.close
 
       player = Replay::Player.new(reporter)
-      success = nil
+      frames = []
+      success = cacheable = nil
       while (frame = Wire.read(reader))
         if frame[0] == :done
-          success = frame[1]
+          success, cacheable = frame[1], frame[2]
           break
         end
+        frames << frame
         player.apply(frame)
       end
       reader.close
       _, status = Process.wait2(pid)
+      # The supervisor collects this when it handles the end marker.
+      @session&.record(label, success && cacheable && status.success?, frames)
       LazyRspec.mark(:end, label)
       return success unless success.nil?
 
@@ -136,13 +176,14 @@ module LazyRspec
         unless quitting?
           success = @world.ordered_example_groups.map { |group| group.run(reporter) }.all?
         end
-        reporter.done(success && !reporter.non_example_failure)
+        complete = unfiltered? && !@config.dry_run? && !@world.wants_to_quit
+        reporter.done(success && !reporter.non_example_failure, complete)
         code = 0
       rescue Exception # rubocop:disable Lint/RescueException
         # Includes `exit` and interrupts. If RSpec already reported the
         # problem, finish normally; otherwise the parent sees the missing
         # final frame and reports the file as crashed.
-        reporter.done(false) if reporter&.non_example_failure
+        reporter.done(false, false) if reporter&.non_example_failure
         code = 1
       ensure
         flush_streams

@@ -1,10 +1,15 @@
 mod launch;
 mod paths;
+mod record;
+mod report;
+mod run;
 mod seccomp;
 mod state;
 mod statcache;
+mod store;
 mod tracer;
 
+use std::cell::Cell;
 use std::ffi::OsString;
 use std::io::BufWriter;
 use std::os::fd::AsRawFd;
@@ -13,66 +18,118 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
 
 const USAGE: &str = "\
-Usage: lazy-rspec trace [options] -- COMMAND [ARGS...]
+Usage: lazy-rspec run [options] [-- RSPEC_ARGS...]
+       lazy-rspec trace [options] -- COMMAND [ARGS...]
 
-Run COMMAND, record every project file it consults, and write the state
-hash of each one to a trace report.
+run    Run the project's specs, skipping every spec file whose recorded
+       inputs are unchanged and replaying its cached result instead.
+trace  Run COMMAND and write the state hash of every project file it
+       consulted to a report.
 
-Options:
+Options for both:
   --root DIR            Project root (default: current directory)
-  --out FILE            Trace report (default: ROOT/.lazy-rspec/last-trace)
   --ignore PATH         Project-relative path to leave untracked; repeatable
   --no-default-ignores  Do not ignore tmp, log, coverage, .lazy-rspec, .git
   --stats               Print counters to stderr when done
+
+Options for run:
+  --runner COMMAND      Command that starts the fork server, split on spaces
+                        (default: $LAZY_RSPEC_RUNNER, else lazy-rspec-runner,
+                        through `bundle exec` when the project has a Gemfile)
+  --global-file PATH    File whose contents are an input to every spec even
+                        if no spec reads it; repeatable (Gemfile.lock is
+                        always included)
+  --global-env NAME     Environment variable whose value is an input to
+                        every spec; repeatable
+
+Options for trace:
+  --out FILE            Trace report (default: ROOT/.lazy-rspec/last-trace)
 ";
 
+#[derive(PartialEq)]
+enum Command {
+    Run,
+    Trace,
+}
+
 struct Options {
+    command: Command,
     root: PathBuf,
     out: Option<PathBuf>,
     ignores: Vec<Vec<u8>>,
     default_ignores: bool,
     stats: bool,
-    command: Vec<OsString>,
+    runner: Option<String>,
+    global_files: Vec<String>,
+    global_envs: Vec<String>,
+    args: Vec<OsString>,
 }
 
 fn parse_args() -> Result<Options, String> {
     let mut args = std::env::args_os().skip(1);
-    match args.next().as_ref().and_then(|a| a.to_str()) {
-        Some("trace") => {}
+    let command = match args.next().as_ref().and_then(|a| a.to_str()) {
+        Some("run") => Command::Run,
+        Some("trace") => Command::Trace,
         Some("-h") | Some("--help") | Some("help") => {
             print!("{USAGE}");
             std::process::exit(0);
         }
-        _ => return Err("expected the `trace` subcommand".into()),
-    }
+        _ => return Err("expected `run` or `trace`".into()),
+    };
     let mut o = Options {
+        command,
         root: PathBuf::from("."),
         out: None,
         ignores: Vec::new(),
         default_ignores: true,
         stats: false,
-        command: Vec::new(),
+        runner: None,
+        global_files: vec!["Gemfile.lock".into()],
+        global_envs: Vec::new(),
+        args: Vec::new(),
     };
     while let Some(a) = args.next() {
         let mut value = |name: &str| args.next().ok_or(format!("{name} needs a value"));
+        let mut text = |name: &str| {
+            value(name)?.into_string().map_err(|_| format!("{name} must be valid UTF-8"))
+        };
+        let run_only = |name: &str| {
+            if o.command == Command::Run {
+                Ok(())
+            } else {
+                Err(format!("{name} only applies to `run`"))
+            }
+        };
         match a.to_str() {
             Some("--") => {
-                o.command = args.collect();
+                o.args = args.collect();
                 break;
             }
-            Some("--root") => o.root = value("--root")?.into(),
-            Some("--out") => o.out = Some(value("--out")?.into()),
+            Some("--root") => o.root = text("--root")?.into(),
+            Some("--out") if o.command == Command::Trace => o.out = Some(text("--out")?.into()),
             Some("--ignore") => {
-                let v = value("--ignore")?.into_vec();
+                let v = text("--ignore")?.into_bytes();
                 let trimmed = v.strip_suffix(b"/").unwrap_or(&v);
                 o.ignores.push(trimmed.strip_prefix(b"./").unwrap_or(trimmed).to_vec());
             }
             Some("--no-default-ignores") => o.default_ignores = false,
             Some("--stats") => o.stats = true,
+            Some("--runner") => {
+                run_only("--runner")?;
+                o.runner = Some(text("--runner")?);
+            }
+            Some("--global-file") => {
+                run_only("--global-file")?;
+                o.global_files.push(text("--global-file")?);
+            }
+            Some("--global-env") => {
+                run_only("--global-env")?;
+                o.global_envs.push(text("--global-env")?);
+            }
             _ => return Err(format!("unknown option {}", a.to_string_lossy())),
         }
     }
-    if o.command.is_empty() {
+    if o.command == Command::Trace && o.args.is_empty() {
         return Err("no command given after `--`".into());
     }
     if o.default_ignores {
@@ -125,24 +182,19 @@ fn prepare_state_dir(root: &Path) -> std::io::Result<PathBuf> {
     Ok(dir)
 }
 
-fn run() -> Result<i32, String> {
-    let opts = parse_args().map_err(|e| format!("{e}\n\n{USAGE}"))?;
-    let policy = paths::Policy::new(&opts.root, opts.ignores)
-        .map_err(|e| format!("cannot use root {}: {e}", opts.root.display()))?;
-    let state_dir = prepare_state_dir(&policy.root)
-        .map_err(|e| format!("cannot create {}/.lazy-rspec: {e}", policy.root.display()))?;
-    let out_path = opts.out.unwrap_or_else(|| state_dir.join("last-trace"));
-    let out = std::fs::File::create(&out_path)
-        .map_err(|e| format!("cannot write {}: {e}", out_path.display()))?;
-    let cache_path = state_dir.join("statcache");
-    let mut cache = statcache::StatCache::load(&cache_path);
-
-    let started = std::time::Instant::now();
-    let child = launch::spawn(&opts.command).map_err(|e| e.to_string())?;
+/// Run `command` under the tracer until it and all its descendants exit.
+/// Returns the command's exit status, the tracer's counters and the sink.
+fn supervise<S: tracer::Sink>(
+    command: &[OsString],
+    policy: &paths::Policy,
+    cache: &mut statcache::StatCache,
+    sink: S,
+) -> Result<(i32, tracer::Stats, S), String> {
+    let child = launch::spawn(command).map_err(|e| e.to_string())?;
     CHILD.store(child.pid, Ordering::Relaxed);
     install_signals();
 
-    let status: std::cell::Cell<Option<i32>> = std::cell::Cell::new(None);
+    let status: Cell<Option<i32>> = Cell::new(None);
     let reap = |block: bool| {
         if status.get().is_some() {
             return;
@@ -155,43 +207,157 @@ fn run() -> Result<i32, String> {
         }
     };
 
-    let mut tracer =
-        tracer::Tracer::new(child.listener.as_raw_fd(), &policy, &mut cache, BufWriter::new(out));
+    let mut tracer = tracer::Tracer::new(child.listener.as_raw_fd(), policy, cache, sink);
     let traced = tracer.run(|| reap(false));
-    let stats = std::mem::take(&mut tracer.stats);
-    drop(tracer);
+    let tracer::Tracer { sink, stats, .. } = tracer;
     while status.get().is_none() {
         reap(true);
     }
     traced.map_err(|e| format!("tracing failed: {e}"))?;
 
-    if let Err(e) = cache.save(&cache_path) {
-        eprintln!("lazy-rspec: warning: cannot save stat cache: {e}");
-    }
     if stats.unreadable > 0 {
         eprintln!(
-            "lazy-rspec: warning: {} file accesses could not be resolved; the trace may be incomplete",
+            "lazy-rspec: warning: {} file accesses could not be resolved; the trace is incomplete",
             stats.unreadable
         );
     }
-    if opts.stats {
-        eprintln!(
-            "lazy-rspec: {} notifications, {} recorded, {} outside root, {} ignored, \
-             {} after prelude, {} unresolved; {} files hashed, {} from stat cache; {:.3}s",
-            stats.notifications,
-            stats.recorded,
-            stats.outside_root,
-            stats.ignored,
-            stats.after_prelude,
-            stats.unreadable,
-            cache.misses,
-            cache.hits,
-            started.elapsed().as_secs_f64()
-        );
-    }
-
     let st = status.get().unwrap_or(0);
-    Ok(if libc::WIFSIGNALED(st) { 128 + libc::WTERMSIG(st) } else { libc::WEXITSTATUS(st) })
+    let code = if libc::WIFSIGNALED(st) { 128 + libc::WTERMSIG(st) } else { libc::WEXITSTATUS(st) };
+    Ok((code, stats, sink))
+}
+
+fn print_stats(stats: &tracer::Stats, cache: &statcache::StatCache, started: std::time::Instant) {
+    eprintln!(
+        "lazy-rspec: {} notifications, {} recorded, {} outside root, {} ignored, \
+         {} unrecorded root, {} unresolved; {} files hashed, {} from stat cache; {:.3}s",
+        stats.notifications,
+        stats.recorded,
+        stats.outside_root,
+        stats.ignored,
+        stats.root_unrecorded,
+        stats.unreadable,
+        cache.misses,
+        cache.hits,
+        started.elapsed().as_secs_f64()
+    );
+}
+
+fn runner_command(opts: &Options, root: &Path) -> Vec<OsString> {
+    let configured = opts.runner.clone().or_else(|| std::env::var("LAZY_RSPEC_RUNNER").ok());
+    match configured {
+        Some(cmd) => cmd.split_whitespace().map(OsString::from).collect(),
+        None if root.join("Gemfile").exists() => {
+            ["bundle", "exec", "lazy-rspec-runner"].map(OsString::from).to_vec()
+        }
+        None => vec!["lazy-rspec-runner".into()],
+    }
+}
+
+/// Inputs that are not traced per path, as name and value pairs.
+fn global_inputs(opts: &Options, root: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut inputs = Vec::new();
+    for file in &opts.global_files {
+        let value = match statcache::hash_file(&root.join(file)) {
+            Ok(hash) => hash.to_vec(),
+            Err(_) => b"absent".to_vec(),
+        };
+        inputs.push((format!("file:{file}"), value));
+    }
+    for name in &opts.global_envs {
+        let value = std::env::var_os(name).map(|v| v.into_vec()).unwrap_or_default();
+        inputs.push((format!("env:{name}"), value));
+    }
+    inputs
+}
+
+/// Delete run directories left behind by supervisors that no longer exist.
+fn remove_stale_run_dirs(state_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(state_dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let pid = name.to_str().and_then(|n| n.strip_prefix("run-")).and_then(|p| p.parse::<u32>().ok());
+        if let Some(pid) = pid {
+            if !Path::new(&format!("/proc/{pid}")).exists() {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+}
+
+fn print_summary(s: &run::Summary) {
+    if !s.planned {
+        return;
+    }
+    let mut line = format!(
+        "lazy-rspec: {} spec file{}: {} unchanged and replayed from cache, {} run",
+        s.files,
+        if s.files == 1 { "" } else { "s" },
+        s.hits,
+        s.ran
+    );
+    if let Some(reason) = &s.uncacheable {
+        line.push_str(&format!(" (caching is off for this run: {reason})"));
+    } else if s.unstable > 0 {
+        line.push_str(&format!(
+            " ({} not cached because an input changed while it ran)",
+            s.unstable
+        ));
+    }
+    eprintln!("{line}");
+}
+
+fn run() -> Result<i32, String> {
+    let opts = parse_args().map_err(|e| format!("{e}\n\n{USAGE}"))?;
+    let policy = paths::Policy::new(&opts.root, opts.ignores.clone())
+        .map_err(|e| format!("cannot use root {}: {e}", opts.root.display()))?;
+    let state_dir = prepare_state_dir(&policy.root)
+        .map_err(|e| format!("cannot create {}/.lazy-rspec: {e}", policy.root.display()))?;
+    let cache_path = state_dir.join("statcache");
+    let mut cache = statcache::StatCache::load(&cache_path);
+    let started = std::time::Instant::now();
+
+    let (code, stats) = match opts.command {
+        Command::Trace => {
+            let out_path = opts.out.clone().unwrap_or_else(|| state_dir.join("last-trace"));
+            let out = std::fs::File::create(&out_path)
+                .map_err(|e| format!("cannot write {}: {e}", out_path.display()))?;
+            let sink = report::ReportSink::new(BufWriter::new(out)).map_err(|e| e.to_string())?;
+            let (code, stats, sink) = supervise(&opts.args, &policy, &mut cache, sink)?;
+            sink.finish().map_err(|e| format!("cannot write {}: {e}", out_path.display()))?;
+            (code, stats)
+        }
+        Command::Run => {
+            // Spec file labels are relative to the root, so run from it.
+            std::env::set_current_dir(&policy.root)
+                .map_err(|e| format!("cannot enter {}: {e}", policy.root.display()))?;
+            remove_stale_run_dirs(&state_dir);
+            let run_dir = state_dir.join(format!("run-{}", std::process::id()));
+            std::fs::create_dir_all(&run_dir)
+                .map_err(|e| format!("cannot create {}: {e}", run_dir.display()))?;
+            std::env::set_var("LAZY_RSPEC_RUN_DIR", &run_dir);
+            // bootsnap would serve cached load-path lookups and compiled
+            // code, hiding file accesses from the tracer.
+            std::env::set_var("DISABLE_BOOTSNAP", "1");
+
+            let store = store::FsStore::new(&state_dir.join("store"));
+            let sink = run::RunSink::new(&store, run_dir.clone(), global_inputs(&opts, &policy.root));
+            let mut command = runner_command(&opts, &policy.root);
+            command.extend(opts.args.iter().cloned());
+            let outcome = supervise(&command, &policy, &mut cache, sink);
+            let _ = std::fs::remove_dir_all(&run_dir);
+            let (code, stats, sink) = outcome?;
+            print_summary(&sink.summary);
+            (code, stats)
+        }
+    };
+
+    if let Err(e) = cache.save(&cache_path) {
+        eprintln!("lazy-rspec: warning: cannot save stat cache: {e}");
+    }
+    if opts.stats {
+        print_stats(&stats, &cache, started);
+    }
+    Ok(code)
 }
 
 fn main() {

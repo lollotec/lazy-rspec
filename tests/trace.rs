@@ -342,12 +342,12 @@ fn attributes_rspec_files_run_by_the_fork_server() {
     let prelude = &first[""];
     assert_eq!(kind(prelude, "spec/spec_helper.rb"), "file");
     assert_eq!(kind(prelude, "lib/shared_setup.rb"), "file");
-    assert_eq!(kind(prelude, "spec"), "dir", "the spec directory is globbed for files");
-    for p in ["lib/calc.rb", "lib/greeter.rb", "config/greeting.txt"] {
+    // Globbing for spec files happens while the root scope is paused: which
+    // files were selected is not an input to any of them.
+    assert_eq!(kind(prelude, "spec"), "dir-exists");
+    for p in ["lib/calc.rb", "lib/greeter.rb", "config/greeting.txt", "spec/calc_spec.rb"] {
         assert!(!prelude.inputs.contains_key(p), "{p} must not be in the prelude");
     }
-    // Globbing for spec files learns that each one exists, not what it says.
-    assert_eq!(kind(prelude, "spec/calc_spec.rb"), "file-exists");
 
     let calc = &first["spec/calc_spec.rb"];
     assert_eq!(kind(calc, "spec/calc_spec.rb"), "file");

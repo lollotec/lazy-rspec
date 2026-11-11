@@ -13,11 +13,11 @@
 
 use crate::paths::{normalize, Policy};
 use crate::seccomp::{self, Access as SyscallAccess, Notif, Traced};
-use crate::state::{hex, set_hash, state_of, Access, State};
+use crate::state::{state_of, Access, State};
 use crate::statcache::StatCache;
 use std::collections::HashMap;
 use std::ffi::CString;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
 pub const MARK_PREFIX: &[u8] = b"/.lazy-rspec/mark/";
@@ -28,6 +28,9 @@ pub const F_WRITE: u8 = 4;
 pub const F_EXEC: u8 = 8;
 /// Opened with O_DIRECTORY: its entries may be read, its contents may not.
 pub const F_LIST: u8 = 16;
+/// The contents were read before the scope first wrote to the path, so the
+/// scope depends on what was there beforehand.
+pub const F_READ_FIRST: u8 = 32;
 
 const ROOT_SCOPE: u32 = 0;
 const MAX_TASKS: usize = 4096;
@@ -39,8 +42,8 @@ pub struct Stats {
     pub recorded: u64,
     pub outside_root: u64,
     pub ignored: u64,
-    /// Accesses by the root scope after it was closed by `prelude-end`.
-    pub after_prelude: u64,
+    /// Root-scope accesses made while it was paused or after `prelude-end`.
+    pub root_unrecorded: u64,
     /// Notifications whose path could not be read or resolved. Each one is a
     /// dependency the trace may be missing.
     pub unreadable: u64,
@@ -56,14 +59,57 @@ struct Task {
 
 struct Scope {
     label: Vec<u8>,
-    paths: HashMap<Vec<u8>, u8>,
+    /// Access flags and the time of first access, per path.
+    paths: HashMap<Vec<u8>, (u8, i64)>,
 }
 
-pub struct Tracer<'a, W: Write> {
+impl Scope {
+    fn new(label: Vec<u8>) -> Scope {
+        Scope { label, paths: HashMap::new() }
+    }
+}
+
+/// What the tracer and its sink need to hash paths.
+pub struct Ctx<'a> {
+    pub policy: &'a Policy,
+    pub cache: &'a mut StatCache,
+}
+
+pub struct Input {
+    pub path: Vec<u8>,
+    pub state: State,
+    pub flags: u8,
+}
+
+/// A closed scope: every path it consulted, with the state found at close.
+pub struct ScopeReport {
+    /// Empty for the root scope.
+    pub label: Vec<u8>,
+    /// Sorted by path.
+    pub inputs: Vec<Input>,
+    pub outputs: Vec<Vec<u8>>,
+    /// Inputs that changed on disk after the scope first looked at them. The
+    /// recorded state may then differ from what the scope actually saw, so
+    /// such a report must not be used to justify skipping work.
+    pub unstable: usize,
+}
+
+/// Receives closed scopes and any marker the tracer does not handle itself.
+/// The traced process is blocked in its syscall while a callback runs, which
+/// makes a marker a synchronous call into the supervisor.
+pub trait Sink {
+    fn scope_closed(&mut self, ctx: &mut Ctx, report: ScopeReport, stats: &Stats) -> io::Result<()>;
+    fn mark(&mut self, _ctx: &mut Ctx, _name: &[u8], _stats: &Stats) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub struct Tracer<'a, S: Sink> {
     listener: RawFd,
     policy: &'a Policy,
     cache: &'a mut StatCache,
-    out: W,
+    pub sink: S,
+    root_paused: bool,
     syscalls: HashMap<i64, Traced>,
     tasks: HashMap<i32, Task>,
     /// Process that opened each scope, by tgid.
@@ -75,15 +121,16 @@ pub struct Tracer<'a, W: Write> {
     pub stats: Stats,
 }
 
-impl<'a, W: Write> Tracer<'a, W> {
-    pub fn new(listener: RawFd, policy: &'a Policy, cache: &'a mut StatCache, out: W) -> Self {
+impl<'a, S: Sink> Tracer<'a, S> {
+    pub fn new(listener: RawFd, policy: &'a Policy, cache: &'a mut StatCache, sink: S) -> Self {
         let mut scopes = HashMap::new();
-        scopes.insert(ROOT_SCOPE, Scope { label: Vec::new(), paths: HashMap::new() });
+        scopes.insert(ROOT_SCOPE, Scope::new(Vec::new()));
         Tracer {
             listener,
             policy,
             cache,
-            out,
+            sink,
+            root_paused: false,
             syscalls: seccomp::traced_syscalls().into_iter().map(|s| (s.nr as i64, s)).collect(),
             tasks: HashMap::new(),
             scope_roots: HashMap::new(),
@@ -98,7 +145,6 @@ impl<'a, W: Write> Tracer<'a, W> {
     /// runs whenever the wait is interrupted by a signal; the caller uses it
     /// to reap the child.
     pub fn run(&mut self, mut on_idle: impl FnMut()) -> io::Result<()> {
-        writeln!(self.out, "lazy-rspec-trace\t1")?;
         loop {
             let mut pfd = libc::pollfd { fd: self.listener, events: libc::POLLIN, revents: 0 };
             // SAFETY: one valid pollfd.
@@ -195,11 +241,15 @@ impl<'a, W: Write> Tracer<'a, W> {
             return Ok(());
         }
         match self.scopes.get_mut(&scope) {
-            Some(s) => {
+            Some(s) if !(scope == ROOT_SCOPE && self.root_paused) => {
                 self.stats.recorded += 1;
-                *s.paths.entry(rel).or_insert(0) |= flag;
+                let entry = s.paths.entry(rel).or_insert_with(|| (0, coarse_now_ns()));
+                if flag & (F_READ | F_EXEC) != 0 && entry.0 & F_WRITE == 0 {
+                    entry.0 |= F_READ_FIRST;
+                }
+                entry.0 |= flag;
             }
-            None => self.stats.after_prelude += 1,
+            _ => self.stats.root_unrecorded += 1,
         }
         Ok(())
     }
@@ -212,7 +262,7 @@ impl<'a, W: Write> Tracer<'a, W> {
             };
             let id = self.next_scope;
             self.next_scope += 1;
-            self.scopes.insert(id, Scope { label: label.to_vec(), paths: HashMap::new() });
+            self.scopes.insert(id, Scope::new(label.to_vec()));
             self.scope_roots.insert(tgid, id);
             self.open.push(id);
             for t in self.tasks.values_mut().filter(|t| t.tgid == tgid) {
@@ -229,6 +279,15 @@ impl<'a, W: Write> Tracer<'a, W> {
                 let id = self.open.remove(pos);
                 self.close_scope(id)?;
             }
+        } else if mark == b"root-pause" {
+            // The root process is about to do work that no spec's result
+            // depends on, such as globbing for spec files.
+            self.root_paused = true;
+        } else if mark == b"root-resume" {
+            self.root_paused = false;
+        } else {
+            let mut ctx = Ctx { policy: self.policy, cache: &mut *self.cache };
+            self.sink.mark(&mut ctx, mark, &self.stats)?;
         }
         Ok(())
     }
@@ -297,47 +356,36 @@ impl<'a, W: Write> Tracer<'a, W> {
         self.scope_roots.retain(|_, s| *s != id);
         self.tasks.retain(|_, t| t.scope != id);
 
-        let mut paths: Vec<(Vec<u8>, u8)> = scope.paths.into_iter().collect();
+        let mut paths: Vec<(Vec<u8>, (u8, i64))> = scope.paths.into_iter().collect();
         paths.sort();
-        let mut inputs: Vec<(Vec<u8>, State)> = Vec::new();
-        let mut flags: Vec<u8> = Vec::new();
-        let mut outputs: Vec<Vec<u8>> = Vec::new();
-        for (path, f) in paths {
-            if f & F_WRITE != 0 {
-                outputs.push(path);
+        let mut report =
+            ScopeReport { label: scope.label, inputs: Vec::new(), outputs: Vec::new(), unstable: 0 };
+        for (path, (flags, first_access)) in paths {
+            if flags & F_WRITE != 0 && flags & F_READ_FIRST == 0 {
+                report.outputs.push(path);
                 continue;
             }
             let access = Access {
-                contents: f & (F_READ | F_EXEC) != 0,
-                listing: f & (F_READ | F_LIST) != 0,
+                contents: flags & (F_READ | F_EXEC) != 0,
+                listing: flags & (F_READ | F_LIST) != 0,
             };
             let state = state_of(self.policy, self.cache, &path, access);
-            inputs.push((path, state));
-            flags.push(f);
+            // A path the scope read and then wrote is an input it changed
+            // itself; its state now is not the state the scope started from.
+            if flags & F_WRITE != 0 || changed_since(self.policy, &path, first_access) {
+                report.unstable += 1;
+            }
+            report.inputs.push(Input { path, state, flags });
         }
-        let out = &mut self.out;
-        out.write_all(b"S\t")?;
-        out.write_all(&escape(&scope.label))?;
-        writeln!(out, "\t{}\t{}", hex(&set_hash(&inputs)), inputs.len())?;
-        for ((path, state), f) in inputs.iter().zip(&flags) {
-            write!(out, "P\t{}\t{}\t{}\t", state.kind.name(), hex(&state.digest), flag_letters(*f))?;
-            out.write_all(&escape(path))?;
-            out.write_all(b"\n")?;
-        }
-        for path in &outputs {
-            out.write_all(b"O\t")?;
-            out.write_all(&escape(path))?;
-            out.write_all(b"\n")?;
-        }
-        Ok(())
+        let mut ctx = Ctx { policy: self.policy, cache: &mut *self.cache };
+        self.sink.scope_closed(&mut ctx, report, &self.stats)
     }
 
     fn finish(&mut self) -> io::Result<()> {
         for id in std::mem::take(&mut self.open) {
             self.close_scope(id)?;
         }
-        self.close_scope(ROOT_SCOPE)?;
-        self.out.flush()
+        self.close_scope(ROOT_SCOPE)
     }
 }
 
@@ -363,28 +411,22 @@ fn open_flag(flags: u64) -> Option<u8> {
     Some(F_READ)
 }
 
-fn flag_letters(f: u8) -> String {
-    let mut s = String::new();
-    for (bit, c) in [(F_READ, 'r'), (F_LIST, 'l'), (F_PROBE, 'p'), (F_EXEC, 'x')] {
-        if f & bit != 0 {
-            s.push(c);
-        }
-    }
-    s
+/// Coarse wall-clock time: the clock the kernel stamps files with, so the
+/// two can be compared without a filesystem-granularity margin.
+fn coarse_now_ns() -> i64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `ts` is a valid timespec.
+    unsafe { libc::clock_gettime(libc::CLOCK_REALTIME_COARSE, &mut ts) };
+    ts.tv_sec as i64 * 1_000_000_000 + ts.tv_nsec as i64
 }
 
-/// Escape a path or label for the tab-separated report.
-pub fn escape(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len());
-    for &b in bytes {
-        match b {
-            b'\\' => out.extend_from_slice(b"\\\\"),
-            b'\t' => out.extend_from_slice(b"\\t"),
-            b'\n' => out.extend_from_slice(b"\\n"),
-            _ => out.push(b),
-        }
+/// True if the path's inode changed at or after `since_ns`.
+fn changed_since(policy: &Policy, rel: &[u8], since_ns: i64) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::metadata(policy.absolute(rel)) {
+        Ok(m) => m.ctime() * 1_000_000_000 + m.ctime_nsec() >= since_ns,
+        Err(_) => false,
     }
-    out
 }
 
 fn read_remote(tid: i32, addr: u64, buf: &mut [u8]) -> Option<usize> {

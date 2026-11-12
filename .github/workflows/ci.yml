@@ -1,0 +1,107 @@
+name: CI
+
+on:
+  push:
+  workflow_dispatch:
+  schedule:
+    # Mondays 04:17 UTC: the tests plus the longer soundness soak.
+    - cron: "17 4 * * 1"
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Formatting
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+  test:
+    name: Test (Ruby ${{ matrix.ruby }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        ruby: ["3.2", "3.3", "3.4"]
+    env:
+      # A test whose tools are missing fails instead of skipping.
+      LAZY_RSPEC_NO_SKIP: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: ${{ matrix.ruby }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Install gems
+        # Installed outside Bundler: the Rails fixture app has no Gemfile and
+        # loads these straight from the default gem home.
+        run: gem install --no-document rspec rails rspec-rails sqlite3
+      - name: Versions
+        run: |
+          uname -r
+          ruby --version
+          cargo --version
+          rails --version
+      - name: Build
+        run: cargo build --release --locked
+      - name: Rust tests
+        run: cargo test --locked
+      - name: Ruby specs
+        run: rspec
+
+  soak:
+    name: Soundness soak
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    env:
+      LAZY_RSPEC_NO_SKIP: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+      - uses: Swatinem/rust-cache@v2
+      - name: Install gems
+        run: gem install --no-document rspec
+      - name: Soak
+        run: cargo test --release --locked --test soundness -- --ignored --nocapture
+
+  package:
+    name: Package
+    needs: test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+      - uses: Swatinem/rust-cache@v2
+      - name: Build gems
+        run: rake gem:source gem:native
+      - name: Install the precompiled gem and run it
+        run: |
+          gem install --no-document pkg/lazy_rspec-native.gem
+          .github/smoke.sh
+      - name: Install the source gem and run it
+        run: |
+          gem uninstall --all --executables lazy_rspec
+          gem install --no-document pkg/lazy_rspec.gem
+          .github/smoke.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gems
+          path: pkg/*.gem
+          if-no-files-found: error

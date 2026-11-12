@@ -25,15 +25,13 @@ pub fn spawn(cmd: &[OsString]) -> io::Result<Child> {
 
     let mut sv = [0 as RawFd; 2];
     // SAFETY: `sv` has room for two fds.
-    if unsafe {
-        libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0, sv.as_mut_ptr())
-    } != 0
+    if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0, sv.as_mut_ptr()) }
+        != 0
     {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: socketpair just returned these fds.
-    let (parent_sock, child_sock) =
-        unsafe { (OwnedFd::from_raw_fd(sv[0]), OwnedFd::from_raw_fd(sv[1])) };
+    let (parent_sock, child_sock) = unsafe { (OwnedFd::from_raw_fd(sv[0]), OwnedFd::from_raw_fd(sv[1])) };
 
     // SAFETY: the process is single-threaded, so the child may run ordinary
     // Rust code until it execs.
@@ -46,10 +44,9 @@ pub fn spawn(cmd: &[OsString]) -> io::Result<Child> {
         child_main(child_sock, &filter, &argv_ptrs, &cmd[0]);
     }
     drop(child_sock);
-    let listener = recv_fd(parent_sock.as_raw_fd()).map_err(|e| {
+    let listener = recv_fd(parent_sock.as_raw_fd()).inspect_err(|_| {
         // SAFETY: reap the child we just forked.
         unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
-        e
     })?;
     Ok(Child { pid, listener })
 }
@@ -138,15 +135,9 @@ fn recv_fd(sock: RawFd) -> io::Result<OwnedFd> {
             return Err(io::Error::last_os_error());
         }
         let c = libc::CMSG_FIRSTHDR(&msg);
-        if n == 0
-            || c.is_null()
-            || (*c).cmsg_level != libc::SOL_SOCKET
-            || (*c).cmsg_type != libc::SCM_RIGHTS
+        if n == 0 || c.is_null() || (*c).cmsg_level != libc::SOL_SOCKET || (*c).cmsg_type != libc::SCM_RIGHTS
         {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
-                "the traced command could not be started under seccomp",
-            ));
+            return Err(io::Error::other("the traced command could not be started under seccomp"));
         }
         let mut fd: RawFd = -1;
         std::ptr::copy_nonoverlapping(libc::CMSG_DATA(c), &mut fd as *mut RawFd as *mut u8, 4);

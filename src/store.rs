@@ -148,7 +148,12 @@ mod tests {
         // Touching moves a record to the front; deleting removes it.
         let old = SystemTime::now() - std::time::Duration::from_secs(3600);
         for name in ["a", "b"] {
-            std::fs::File::options().append(true).open(dir.join("traces/k").join(name)).unwrap().set_modified(old).unwrap();
+            std::fs::File::options()
+                .append(true)
+                .open(dir.join("traces/k").join(name))
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
         }
         store.touch("traces/k/b").unwrap();
         assert_eq!(store.list("traces/k").unwrap()[0].key, "traces/k/b");

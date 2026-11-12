@@ -20,6 +20,16 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const BIN: &str = env!("CARGO_BIN_EXE_lazy-rspec");
+
+/// Report a missing tool. Under `LAZY_RSPEC_NO_SKIP`, as in CI, a missing
+/// tool is a failure, so a broken setup cannot pass by skipping everything.
+#[track_caller]
+fn skip(reason: &str) {
+    if std::env::var_os("LAZY_RSPEC_NO_SKIP").is_some() {
+        panic!("cannot skip under LAZY_RSPEC_NO_SKIP: {reason}");
+    }
+    eprintln!("skipping: {reason}");
+}
 const LIBS: usize = 8;
 const DATA: usize = 4;
 const OPTS: usize = 3;
@@ -88,9 +98,7 @@ impl Project {
         std::fs::create_dir_all(&dir).unwrap();
         let dir = std::fs::canonicalize(&dir).unwrap();
 
-        let lib_deps = (0..LIBS)
-            .map(|i| (i + 1..LIBS).filter(|_| rng.chance(3)).collect())
-            .collect();
+        let lib_deps = (0..LIBS).map(|i| (i + 1..LIBS).filter(|_| rng.chance(3)).collect()).collect();
         let pick = |rng: &mut Rng, n: usize, max: usize| -> Vec<usize> {
             let mut set = BTreeSet::new();
             for _ in 0..rng.below(max + 1) {
@@ -104,7 +112,13 @@ impl Project {
                 if libs.is_empty() {
                     libs.push(rng.below(LIBS));
                 }
-                Spec { libs, data: pick(rng, DATA, 2), opts: pick(rng, OPTS, 2), globs: rng.chance(2), comments: 0 }
+                Spec {
+                    libs,
+                    data: pick(rng, DATA, 2),
+                    opts: pick(rng, OPTS, 2),
+                    globs: rng.chance(2),
+                    comments: 0,
+                }
             })
             .collect();
         let project = Project {
@@ -405,7 +419,7 @@ fn check(seed: u64, steps: usize) {
         .map(|o| o.status.success())
         .unwrap_or(false);
     if !have_rspec {
-        eprintln!("skipping: no ruby with rspec-core");
+        skip("no ruby with rspec-core");
         return;
     }
     let mut rng = Rng(seed);

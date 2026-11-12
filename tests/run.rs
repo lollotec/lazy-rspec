@@ -6,6 +6,16 @@ use std::process::Command;
 
 const BIN: &str = env!("CARGO_BIN_EXE_lazy-rspec");
 
+/// Report a missing tool. Under `LAZY_RSPEC_NO_SKIP`, as in CI, a missing
+/// tool is a failure, so a broken setup cannot pass by skipping everything.
+#[track_caller]
+fn skip(reason: &str) {
+    if std::env::var_os("LAZY_RSPEC_NO_SKIP").is_some() {
+        panic!("cannot skip under LAZY_RSPEC_NO_SKIP: {reason}");
+    }
+    eprintln!("skipping: {reason}");
+}
+
 struct Outcome {
     code: i32,
     stdout: String,
@@ -30,7 +40,7 @@ fn have_rspec() -> bool {
         .map(|o| o.status.success())
         .unwrap_or(false);
     if !ok {
-        eprintln!("skipping: no ruby with rspec-core");
+        skip("no ruby with rspec-core");
     }
     ok
 }
@@ -70,11 +80,8 @@ fn project(name: &str) -> PathBuf {
 
 fn run(dir: &Path, rspec_args: &[&str]) -> Outcome {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let runner = format!(
-        "ruby -I{} {}",
-        repo.join("lib").display(),
-        repo.join("exe/lazy-rspec-runner").display()
-    );
+    let runner =
+        format!("ruby -I{} {}", repo.join("lib").display(), repo.join("exe/lazy-rspec-runner").display());
     let out = Command::new(BIN)
         .args(["run", "--runner", &runner, "--", "--no-color", "--order", "defined"])
         .args(rspec_args)

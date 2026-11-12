@@ -45,9 +45,12 @@ pub fn now_ns() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as i64).unwrap_or(0)
 }
 
+/// Stamp and content hash, by project-relative path.
+type Entries = HashMap<Vec<u8>, (Stamp, [u8; 32])>;
+
 #[derive(Default)]
 pub struct StatCache {
-    entries: HashMap<Vec<u8>, (Stamp, [u8; 32])>,
+    entries: Entries,
     dirty: bool,
     pub hits: u64,
     pub misses: u64,
@@ -115,7 +118,7 @@ impl StatCache {
     }
 }
 
-fn parse(bytes: &[u8]) -> Option<HashMap<Vec<u8>, (Stamp, [u8; 32])>> {
+fn parse(bytes: &[u8]) -> Option<Entries> {
     let mut r = bytes.strip_prefix(MAGIC.as_slice())?;
     let mut entries = HashMap::new();
     while !r.is_empty() {

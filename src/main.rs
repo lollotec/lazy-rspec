@@ -5,8 +5,8 @@ mod record;
 mod report;
 mod run;
 mod seccomp;
-mod state;
 mod statcache;
+mod state;
 mod store;
 mod tracer;
 
@@ -108,9 +108,8 @@ fn parse_args() -> Result<Options, String> {
     };
     while let Some(a) = args.next() {
         let mut value = |name: &str| args.next().ok_or(format!("{name} needs a value"));
-        let mut text = |name: &str| {
-            value(name)?.into_string().map_err(|_| format!("{name} must be valid UTF-8"))
-        };
+        let mut text =
+            |name: &str| value(name)?.into_string().map_err(|_| format!("{name} must be valid UTF-8"));
         let run_only = |name: &str| {
             if o.command == Command::Run {
                 Ok(())
@@ -424,8 +423,7 @@ fn prune_daily(state_dir: &Path, store: &dyn store::Store) {
 }
 
 fn run() -> Result<i32, String> {
-    let argv: Vec<String> =
-        std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+    let argv: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     if argv.first().map(String::as_str) == Some("cache") {
         return cache_command(&argv[1..]);
     }

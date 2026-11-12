@@ -6,6 +6,16 @@ use std::process::Command;
 
 const BIN: &str = env!("CARGO_BIN_EXE_lazy-rspec");
 
+/// Report a missing tool. Under `LAZY_RSPEC_NO_SKIP`, as in CI, a missing
+/// tool is a failure, so a broken setup cannot pass by skipping everything.
+#[track_caller]
+fn skip(reason: &str) {
+    if std::env::var_os("LAZY_RSPEC_NO_SKIP").is_some() {
+        panic!("cannot skip under LAZY_RSPEC_NO_SKIP: {reason}");
+    }
+    eprintln!("skipping: {reason}");
+}
+
 #[derive(Debug, Default, Clone, PartialEq)]
 struct Scope {
     set_hash: String,
@@ -58,14 +68,8 @@ fn project(name: &str, files: &[(&str, &str)]) -> PathBuf {
 }
 
 fn trace(dir: &Path, cmd: &[&str]) -> (i32, Report) {
-    let status = Command::new(BIN)
-        .arg("trace")
-        .arg("--")
-        .args(cmd)
-        .current_dir(dir)
-        .env("PWD", dir)
-        .status()
-        .unwrap();
+    let status =
+        Command::new(BIN).arg("trace").arg("--").args(cmd).current_dir(dir).env("PWD", dir).status().unwrap();
     let text = std::fs::read_to_string(dir.join(".lazy-rspec/last-trace")).unwrap();
     (status.code().unwrap(), parse(&text))
 }
@@ -178,7 +182,7 @@ fn symlinks_hash_their_target_and_their_destination() {
 #[test]
 fn understands_syscall_variants_threads_and_scopes() {
     if !have("cc") {
-        eprintln!("skipping: no C compiler");
+        skip("no C compiler");
         return;
     }
     let files = [
@@ -193,12 +197,7 @@ fn understands_syscall_variants_threads_and_scopes() {
     let dir = project("syscalls", &files);
     let exe = dir.join(".lazy-rspec-test-bin");
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/syscalls.c");
-    let cc = Command::new("cc")
-        .args(["-O0", "-pthread", "-o"])
-        .arg(&exe)
-        .arg(&fixture)
-        .status()
-        .unwrap();
+    let cc = Command::new("cc").args(["-O0", "-pthread", "-o"]).arg(&exe).arg(&fixture).status().unwrap();
     assert!(cc.success());
 
     let (code, report) = trace(&dir, &[exe.to_str().unwrap()]);
@@ -227,7 +226,7 @@ fn understands_syscall_variants_threads_and_scopes() {
 #[test]
 fn attributes_ruby_loads_to_the_forked_child_that_made_them() {
     if !have("ruby") {
-        eprintln!("skipping: no ruby");
+        skip("no ruby");
         return;
     }
     let main = r#"
@@ -312,7 +311,7 @@ fn attributes_rspec_files_run_by_the_fork_server() {
         .map(|o| o.status.success())
         .unwrap_or(false);
     if !have_rspec {
-        eprintln!("skipping: no ruby with rspec-core");
+        skip("no ruby with rspec-core");
         return;
     }
     let files = [

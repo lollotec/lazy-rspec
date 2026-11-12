@@ -13,8 +13,8 @@
 
 use crate::paths::{normalize, Policy};
 use crate::seccomp::{self, Access as SyscallAccess, Notif, Traced};
-use crate::state::{state_of, Access, Kind, State};
 use crate::statcache::StatCache;
+use crate::state::{state_of, Access, Kind, State};
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::io::{self, Read};
@@ -131,7 +131,7 @@ impl<'a, S: Sink> Tracer<'a, S> {
             cache,
             sink,
             root_paused: false,
-            syscalls: seccomp::traced_syscalls().into_iter().map(|s| (s.nr as i64, s)).collect(),
+            syscalls: seccomp::traced_syscalls().into_iter().map(|s| (s.nr, s)).collect(),
             tasks: HashMap::new(),
             scope_roots: HashMap::new(),
             scopes,
@@ -380,9 +380,7 @@ impl<'a, S: Sink> Tracer<'a, S> {
             // itself; its state now is not the state the scope started from.
             // A path only checked for existence has no content to go stale.
             let has_content = matches!(state.kind, Kind::File | Kind::DirListing);
-            if flags & F_WRITE != 0
-                || (has_content && changed_since(self.policy, &path, first_access))
-            {
+            if flags & F_WRITE != 0 || (has_content && changed_since(self.policy, &path, first_access)) {
                 report.unstable.push(path.clone());
             }
             report.inputs.push(Input { path, state, flags });
@@ -427,7 +425,7 @@ fn coarse_now_ns() -> i64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: `ts` is a valid timespec.
     unsafe { libc::clock_gettime(libc::CLOCK_REALTIME_COARSE, &mut ts) };
-    ts.tv_sec as i64 * 1_000_000_000 + ts.tv_nsec as i64
+    ts.tv_sec * 1_000_000_000 + ts.tv_nsec
 }
 
 /// True if the path's inode changed at or after `since_ns`.

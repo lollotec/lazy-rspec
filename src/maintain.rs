@@ -37,8 +37,8 @@ pub fn merge(dst: &dyn Store, src: &dyn Store) -> io::Result<MergeReport> {
         for item in src.list(&spec.key)? {
             let Some(bytes) = src.get(&item.key)? else { continue };
             let name = item.key.rsplit('/').next().unwrap_or("");
-            let valid = TraceRecord::decode(&bytes)
-                .is_some_and(|r| hex(&trace_hash(&r.prelude, &r.entries)) == name);
+            let valid =
+                TraceRecord::decode(&bytes).is_some_and(|r| hex(&trace_hash(&r.prelude, &r.entries)) == name);
             copy(dst, &item.key, &bytes, valid, &mut report)?;
         }
     }

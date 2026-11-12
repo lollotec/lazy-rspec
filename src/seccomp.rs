@@ -84,13 +84,7 @@ pub struct Traced {
     pub at_flags: Option<usize>,
 }
 
-const fn t(
-    nr: c_long,
-    dirfd: Option<usize>,
-    path: usize,
-    access: Access,
-    at_flags: Option<usize>,
-) -> Traced {
+const fn t(nr: c_long, dirfd: Option<usize>, path: usize, access: Access, at_flags: Option<usize>) -> Traced {
     Traced { nr, dirfd, path, access, at_flags }
 }
 

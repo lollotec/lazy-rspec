@@ -67,11 +67,7 @@ pub struct Policy {
 }
 
 impl Policy {
-    pub fn new(
-        root: &Path,
-        ignores: Vec<Vec<u8>>,
-        autoload_dirs: Vec<Vec<u8>>,
-    ) -> std::io::Result<Policy> {
+    pub fn new(root: &Path, ignores: Vec<Vec<u8>>, autoload_dirs: Vec<Vec<u8>>) -> std::io::Result<Policy> {
         let canonical = std::fs::canonicalize(root)?;
         let mut spellings = vec![canonical.as_os_str().as_bytes().to_vec()];
         let mut add = |p: &Path| {
@@ -114,7 +110,8 @@ impl Policy {
             return false;
         }
         !self.spellings.iter().any(|root| {
-            raw.starts_with(root) && (raw.len() == root.len() || raw[root.len()] == b'/' || root.as_slice() == b"/")
+            raw.starts_with(root)
+                && (raw.len() == root.len() || raw[root.len()] == b'/' || root.as_slice() == b"/")
         })
     }
 

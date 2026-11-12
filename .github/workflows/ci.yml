@@ -98,6 +98,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build gems
         run: rake gem:source gem:native
+      - name: Install rspec
+        # The gem depends on rspec-core only; the smoke test's spec also
+        # needs rspec-expectations.
+        run: gem install --no-document rspec
       - name: Install the precompiled gem and run it
         run: |
           gem install --no-document pkg/lazy_rspec-native.gem

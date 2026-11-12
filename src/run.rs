@@ -16,14 +16,14 @@ use crate::record::{decode_set, encode_set, Entry, TraceRecord};
 use crate::state::{hex, set_hash, state_of, Access, Kind, State};
 use crate::store::Store;
 use crate::tracer::{Ctx, ScopeReport, Sink, Stats};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
 
 /// Bump when the meaning of a stored trace changes.
 const KEY_VERSION: &[u8] = b"lazy-rspec key 1\0";
 /// How many stored traces to try per spec file before giving up.
-const MAX_TRACES_TRIED: usize = 16;
+pub const MAX_TRACES_TRIED: usize = 16;
 
 #[derive(Default, Debug)]
 pub struct Summary {
@@ -50,6 +50,7 @@ pub struct RunSink<'s> {
     prelude: Option<Prelude>,
     path_memo: HashMap<(Vec<u8>, Access), State>,
     set_memo: HashMap<[u8; 32], bool>,
+    touched_sets: HashSet<[u8; 32]>,
     pub summary: Summary,
 }
 
@@ -72,6 +73,7 @@ impl<'s> RunSink<'s> {
             prelude: None,
             path_memo: HashMap::new(),
             set_memo: HashMap::new(),
+            touched_sets: HashSet::new(),
             summary: Summary::default(),
         }
     }
@@ -135,7 +137,7 @@ impl<'s> RunSink<'s> {
     /// current tree.
     fn lookup(&mut self, ctx: &mut Ctx, label: &[u8]) -> io::Result<Option<Vec<u8>>> {
         let prefix = format!("traces/{}", self.spec_key(label));
-        for key in self.store.list(&prefix)?.into_iter().take(MAX_TRACES_TRIED) {
+        for key in self.store.list(&prefix)?.into_iter().take(MAX_TRACES_TRIED).map(|l| l.key) {
             let Some(record) = self.store.get(&key)?.and_then(|b| TraceRecord::decode(&b)) else {
                 continue;
             };
@@ -143,6 +145,11 @@ impl<'s> RunSink<'s> {
                 && self.set_matches(ctx, &record.prelude)?
                 && self.entries_match(ctx, &record.entries)
             {
+                // Mark both records as in use so pruning keeps them.
+                let _ = self.store.touch(&key);
+                if self.touched_sets.insert(record.prelude) {
+                    let _ = self.store.touch(&format!("sets/{}", hex(&record.prelude)));
+                }
                 return Ok(Some(record.result));
             }
         }
@@ -198,11 +205,7 @@ impl<'s> RunSink<'s> {
             self.store.put_if_absent(&key, &encode_set(&prelude.entries))?;
             prelude.stored = true;
         }
-        let pairs: Vec<_> = entries.iter().map(|e| (e.path.clone(), e.state)).collect();
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(&prelude.hash);
-        hasher.update(&set_hash(&pairs));
-        let key = format!("traces/{spec_key}/{}", hex(hasher.finalize().as_bytes()));
+        let key = format!("traces/{spec_key}/{}", hex(&trace_hash(&prelude.hash, &entries)));
         let created = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -254,6 +257,19 @@ impl Sink for RunSink<'_> {
         }
         self.store_trace(report.label, entries, result)
     }
+}
+
+pub fn entries_hash(entries: &[Entry]) -> [u8; 32] {
+    let pairs: Vec<_> = entries.iter().map(|e| (e.path.clone(), e.state)).collect();
+    set_hash(&pairs)
+}
+
+/// The name a trace is stored under within its spec key.
+pub fn trace_hash(prelude: &[u8; 32], entries: &[Entry]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(prelude);
+    hasher.update(&entries_hash(entries));
+    *hasher.finalize().as_bytes()
 }
 
 /// Only spec files inside the project have their own contents traced.

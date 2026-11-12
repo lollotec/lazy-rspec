@@ -314,3 +314,122 @@ fn a_spec_that_modifies_its_own_input_is_not_cached() {
     assert_eq!((second.cached, second.ran), (2, 1), "{}", second.stderr);
     assert_eq!(std::fs::read_to_string(dir.join("counter.txt")).unwrap(), "2\n");
 }
+
+fn copy_tree(from: &Path, to: &Path, skip: &str) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name() == skip {
+            continue;
+        }
+        let dest = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &dest, skip);
+        } else {
+            std::fs::copy(entry.path(), dest).unwrap();
+        }
+    }
+}
+
+/// A second checkout of `dir` at another path, without its cache.
+fn checkout(dir: &Path, name: &str) -> PathBuf {
+    let copy = dir.with_file_name(format!("{}-{name}", dir.file_name().unwrap().to_str().unwrap()));
+    let _ = std::fs::remove_dir_all(&copy);
+    copy_tree(dir, &copy, ".lazy-rspec");
+    std::fs::canonicalize(&copy).unwrap()
+}
+
+fn cache(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new(BIN).arg("cache").args(args).current_dir(dir).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn a_store_copied_to_another_checkout_serves_it() {
+    if !have_rspec() {
+        return;
+    }
+    let origin = project("share-origin");
+    let recorded = run(&origin, &["--format", "documentation"]);
+    assert_eq!(recorded.ran, 2);
+
+    // As when CI restores a cache directory into a fresh clone elsewhere.
+    let clone = checkout(&origin, "clone");
+    copy_tree(&origin.join(".lazy-rspec/store"), &clone.join(".lazy-rspec/store"), "tmp");
+    let r = run(&clone, &["--format", "documentation"]);
+    assert_eq!((r.code, r.cached, r.ran), (0, 2, 0), "{}", r.stderr);
+    assert!(!r.booted());
+    assert_eq!(without_timings(&r.stdout), without_timings(&recorded.stdout));
+    assert!(!r.stdout.contains(origin.to_str().unwrap()), "no path from the other checkout leaks");
+
+    // The clone is a normal project from here on.
+    write(&clone, "lib/calc.rb", "class Calc; def add(a, b) = b + a; end\n");
+    let r = run(&clone, &[]);
+    assert_eq!((r.cached, r.ran), (1, 1), "{}", r.stderr);
+}
+
+#[test]
+fn stores_from_separate_jobs_merge_into_one() {
+    if !have_rspec() {
+        return;
+    }
+    let base = project("merge-base");
+    let (job_a, job_b) = (checkout(&base, "a"), checkout(&base, "b"));
+    assert_eq!(run(&job_a, &["spec/calc_spec.rb"]).ran, 1);
+    assert_eq!(run(&job_b, &["spec/greeter_spec.rb"]).ran, 1);
+
+    let a_store = job_a.join(".lazy-rspec/store");
+    let b_store = job_b.join(".lazy-rspec/store");
+    let report = cache(&base, &["merge", a_store.to_str().unwrap(), b_store.to_str().unwrap()]);
+    assert!(report.contains("2 added") && report.contains("1 added, 1 already present"), "{report}");
+    assert!(cache(&base, &["stats"]).starts_with("2 traces for 2 spec keys, 1 prelude sets"));
+
+    let r = run(&base, &[]);
+    assert_eq!((r.code, r.cached, r.ran), (0, 2, 0), "{}", r.stderr);
+}
+
+#[test]
+fn concurrent_runs_share_one_store_safely() {
+    if !have_rspec() {
+        return;
+    }
+    let dir = project("concurrent");
+    let handles: Vec<_> = (0..3)
+        .map(|_| {
+            let dir = dir.clone();
+            std::thread::spawn(move || run(&dir, &[]))
+        })
+        .collect();
+    for handle in handles {
+        let r = handle.join().unwrap();
+        assert_eq!(r.code, 0, "{}\n{}", r.stdout, r.stderr);
+        assert_eq!(r.cached + r.ran, 2);
+    }
+    let r = run(&dir, &[]);
+    assert_eq!((r.code, r.cached, r.ran), (0, 2, 0), "{}", r.stderr);
+    let leftovers: Vec<_> = std::fs::read_dir(dir.join(".lazy-rspec"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.starts_with("run-"))
+        .collect();
+    assert!(leftovers.is_empty(), "run directories are cleaned up: {leftovers:?}");
+}
+
+#[test]
+fn pruning_keeps_recent_traces_and_can_empty_the_store() {
+    if !have_rspec() {
+        return;
+    }
+    let dir = project("prune");
+    run(&dir, &[]);
+    assert!(cache(&dir, &["prune"]).starts_with("removed 0 traces"));
+    let r = run(&dir, &[]);
+    assert_eq!((r.cached, r.ran), (2, 0));
+
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    assert!(cache(&dir, &["prune", "--keep-days", "0"]).starts_with("removed 2 traces"));
+    assert!(cache(&dir, &["stats"]).starts_with("0 traces"));
+    let r = run(&dir, &[]);
+    assert_eq!((r.cached, r.ran), (0, 2), "{}", r.stderr);
+}

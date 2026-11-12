@@ -3,13 +3,19 @@
 //! Records are immutable and addressed by content-derived keys. There is no
 //! update and no delete in normal operation, so concurrent runs, or stores
 //! copied together from several machines, merge by set union without locks.
-//! The three operations map directly onto object stores (S3: conditional
-//! PutObject, GetObject, ListObjectsV2) and key-value stores (DynamoDB:
-//! conditional PutItem, GetItem, Query).
+//! Deletion happens only in pruning, and `touch` only records that a record
+//! is still in use so pruning can tell.
+//!
+//! The operations map directly onto object stores (S3: conditional
+//! PutObject, GetObject, ListObjectsV2 with a delimiter, DeleteObject, and a
+//! lifecycle rule in place of touch and prune) and key-value stores
+//! (DynamoDB: conditional PutItem, GetItem, Query, DeleteItem, and a TTL
+//! attribute refreshed by touch).
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 
 pub trait Store {
     /// Write `bytes` under `key` unless the key already exists. Returns
@@ -18,8 +24,20 @@ pub trait Store {
 
     fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>>;
 
-    /// Keys directly under `prefix`, newest first where the backend knows.
-    fn list(&self, prefix: &str) -> io::Result<Vec<String>>;
+    /// Keys directly under `prefix`, most recently written or touched first
+    /// where the backend knows.
+    fn list(&self, prefix: &str) -> io::Result<Vec<Listed>>;
+
+    /// Note that a record was just used. Best effort.
+    fn touch(&self, key: &str) -> io::Result<()>;
+
+    fn delete(&self, key: &str) -> io::Result<()>;
+}
+
+pub struct Listed {
+    pub key: String,
+    /// When the record was last written or touched, if the backend knows.
+    pub used: Option<SystemTime>,
 }
 
 pub struct FsStore {
@@ -69,7 +87,25 @@ impl Store for FsStore {
         }
     }
 
-    fn list(&self, prefix: &str) -> io::Result<Vec<String>> {
+    fn touch(&self, key: &str) -> io::Result<()> {
+        std::fs::File::options().append(true).open(self.dir.join(key))?.set_modified(SystemTime::now())
+    }
+
+    fn delete(&self, key: &str) -> io::Result<()> {
+        let path = self.dir.join(key);
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        // Tidy up a directory this emptied; it fails harmlessly otherwise.
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir(parent);
+        }
+        Ok(())
+    }
+
+    fn list(&self, prefix: &str) -> io::Result<Vec<Listed>> {
         let entries = match std::fs::read_dir(self.dir.join(prefix)) {
             Ok(entries) => entries,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -84,7 +120,7 @@ impl Store for FsStore {
             }
         }
         found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        Ok(found.into_iter().map(|(_, key)| key).collect())
+        Ok(found.into_iter().map(|(used, key)| Listed { key, used }).collect())
     }
 }
 
@@ -105,9 +141,22 @@ mod tests {
         assert_eq!(store.get("traces/k/a").unwrap().as_deref(), Some(&b"first"[..]));
 
         assert!(store.put_if_absent("traces/k/b", b"other").unwrap());
-        let mut keys = store.list("traces/k").unwrap();
+        let mut keys: Vec<String> = store.list("traces/k").unwrap().into_iter().map(|l| l.key).collect();
         keys.sort();
         assert_eq!(keys, vec!["traces/k/a", "traces/k/b"]);
+
+        // Touching moves a record to the front; deleting removes it.
+        let old = SystemTime::now() - std::time::Duration::from_secs(3600);
+        for name in ["a", "b"] {
+            std::fs::File::options().append(true).open(dir.join("traces/k").join(name)).unwrap().set_modified(old).unwrap();
+        }
+        store.touch("traces/k/b").unwrap();
+        assert_eq!(store.list("traces/k").unwrap()[0].key, "traces/k/b");
+        store.delete("traces/k/b").unwrap();
+        store.delete("traces/k/b").unwrap();
+        assert_eq!(store.list("traces/k").unwrap().len(), 1);
+        store.delete("traces/k/a").unwrap();
+        assert!(!dir.join("traces/k").exists(), "an emptied directory is removed");
         assert!(std::fs::read_dir(dir.join("tmp")).unwrap().next().is_none(), "no temp files left");
         std::fs::remove_dir_all(&dir).unwrap();
     }

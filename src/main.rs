@@ -1,4 +1,5 @@
 mod launch;
+mod maintain;
 mod paths;
 mod record;
 mod report;
@@ -20,11 +21,18 @@ use std::sync::atomic::{AtomicI32, Ordering};
 const USAGE: &str = "\
 Usage: lazy-rspec run [options] [-- RSPEC_ARGS...]
        lazy-rspec trace [options] -- COMMAND [ARGS...]
+       lazy-rspec cache merge [--root DIR] STORE_DIR...
+       lazy-rspec cache prune [--root DIR] [--keep-days N]
+       lazy-rspec cache stats [--root DIR]
 
 run    Run the project's specs, skipping every spec file whose recorded
        inputs are unchanged and replaying its cached result instead.
 trace  Run COMMAND and write the state hash of every project file it
        consulted to a report.
+cache  Maintain the result cache in ROOT/.lazy-rspec/store. `merge` copies in
+       the records of other stores, for example from parallel CI jobs.
+       `prune` removes traces unused for N days (default 30). `run` prunes
+       with the default once a day.
 
 Options for both:
   --root DIR            Project root (default: current directory)
@@ -323,7 +331,87 @@ fn print_summary(s: &run::Summary) {
     eprintln!("{line}");
 }
 
+const DEFAULT_KEEP_DAYS: u64 = 30;
+const DAY: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+fn cache_command(args: &[String]) -> Result<i32, String> {
+    let usage = || format!("unrecognised cache command\n\n{USAGE}");
+    let (action, mut rest) = args.split_first().ok_or_else(usage)?;
+    let mut root = PathBuf::from(".");
+    let mut keep_days = DEFAULT_KEEP_DAYS;
+    let mut sources = Vec::new();
+    while let Some((arg, tail)) = rest.split_first() {
+        rest = tail;
+        let mut value = |name: &str| {
+            let (v, tail) = rest.split_first().ok_or(format!("{name} needs a value"))?;
+            rest = tail;
+            Ok::<_, String>(v.clone())
+        };
+        match arg.as_str() {
+            "--root" => root = value("--root")?.into(),
+            "--keep-days" if action == "prune" => {
+                keep_days = value("--keep-days")?.parse().map_err(|_| "--keep-days needs a number")?;
+            }
+            a if action == "merge" && !a.starts_with("--") => sources.push(PathBuf::from(a)),
+            _ => return Err(usage()),
+        }
+    }
+    let state_dir = prepare_state_dir(&root).map_err(|e| format!("cannot use {}: {e}", root.display()))?;
+    let store = store::FsStore::new(&state_dir.join("store"));
+    let failed = |e: std::io::Error| format!("cache {action} failed: {e}");
+    match action.as_str() {
+        "merge" if !sources.is_empty() => {
+            for source in &sources {
+                if !source.is_dir() {
+                    return Err(format!("{} is not a directory", source.display()));
+                }
+                let r = maintain::merge(&store, &store::FsStore::new(source)).map_err(failed)?;
+                println!(
+                    "{}: {} added, {} already present, {} rejected",
+                    source.display(),
+                    r.added,
+                    r.already_present,
+                    r.rejected
+                );
+            }
+        }
+        "prune" => {
+            let now = std::time::SystemTime::now();
+            let r = maintain::prune(&store, DAY * keep_days as u32, now).map_err(failed)?;
+            println!(
+                "removed {} traces and {} prelude sets; kept {} and {}",
+                r.traces_removed, r.sets_removed, r.traces_kept, r.sets_kept
+            );
+        }
+        "stats" => {
+            let s = maintain::stats(&store).map_err(failed)?;
+            println!("{} traces for {} spec keys, {} prelude sets", s.traces, s.spec_keys, s.sets);
+        }
+        _ => return Err(usage()),
+    }
+    Ok(0)
+}
+
+/// Prune with the defaults if a day has passed since the last time.
+fn prune_daily(state_dir: &Path, store: &dyn store::Store) {
+    let marker = state_dir.join("last-prune");
+    let now = std::time::SystemTime::now();
+    let last = std::fs::metadata(&marker).and_then(|m| m.modified()).ok();
+    let due = last.is_some_and(|t| now.duration_since(t).is_ok_and(|d| d >= DAY));
+    if due {
+        let _ = maintain::prune(store, DAY * DEFAULT_KEEP_DAYS as u32, now);
+    }
+    if due || last.is_none() {
+        let _ = std::fs::write(&marker, "");
+    }
+}
+
 fn run() -> Result<i32, String> {
+    let argv: Vec<String> =
+        std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+    if argv.first().map(String::as_str) == Some("cache") {
+        return cache_command(&argv[1..]);
+    }
     let opts = parse_args().map_err(|e| format!("{e}\n\n{USAGE}"))?;
     let mut autoload_dirs = opts.autoload_dirs.clone();
     if !opts.default_autoload_dirs {
@@ -370,6 +458,7 @@ fn run() -> Result<i32, String> {
             let _ = std::fs::remove_dir_all(&run_dir);
             let (code, stats, sink) = outcome?;
             print_summary(&sink.summary);
+            prune_daily(&state_dir, &store);
             (code, stats)
         }
     };

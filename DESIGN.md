@@ -194,16 +194,20 @@ and so does a different machine with the same tree.
 
 ### Interface
 
-The store holds immutable records only. There is no update and no delete in
-the hot path, so concurrent runs merge by set union without locks.
+The store holds immutable records. Normal operation only adds them, so
+concurrent runs merge by set union without locks. Deletion happens only in
+pruning.
 
 ```rust
 trait Store {
     /// Write only if the key does not exist. Returns whether it was written.
-    fn put_if_absent(&self, key: &Key, bytes: &[u8]) -> Result<bool>;
-    fn get(&self, key: &Key) -> Result<Option<Vec<u8>>>;
-    /// Keys under a prefix, newest first where the backend can order them.
-    fn list(&self, prefix: &Key) -> Result<Vec<Key>>;
+    fn put_if_absent(&self, key: &str, bytes: &[u8]) -> Result<bool>;
+    fn get(&self, key: &str) -> Result<Option<Vec<u8>>>;
+    /// Keys directly under a prefix, most recently used first.
+    fn list(&self, prefix: &str) -> Result<Vec<Listed>>;
+    /// Note that a record was just used, so pruning keeps it. Best effort.
+    fn touch(&self, key: &str) -> Result<()>;
+    fn delete(&self, key: &str) -> Result<()>;
 }
 ```
 
@@ -228,16 +232,59 @@ trait Store {
 |---|---|---|---|
 | `put_if_absent` | write temp file, then `link()` so an existing key wins | `PutObject` with `If-None-Match: *` | `PutItem` with `attribute_not_exists` |
 | `get` | read file | `GetObject` | `GetItem` |
-| `list` | read directory | `ListObjectsV2` by prefix | `Query` on partition key = spec key |
-| Expiry | prune by mtime | lifecycle rule | TTL attribute |
+| `list` | read directory, sort by mtime | `ListObjectsV2` with a delimiter | `Query` on partition key = spec key |
+| `touch` | set mtime | not needed | refresh TTL attribute |
+| `delete` | unlink | `DeleteObject` | `DeleteItem` |
+| Expiry | `cache prune` by mtime | lifecycle rule | TTL attribute |
 
 DynamoDB items are limited to 400 KB. Keeping the prelude in a shared `sets/`
 record and compressing traces keeps records small; a record that still
 exceeds the limit will need chunking in that backend.
 
-The filesystem backend lives in `.lazy-rspec/store/`. Because records are
-immutable and content-addressed, restoring it from a CI cache and merging
-directories from concurrent jobs is a plain file copy.
+The filesystem backend lives in `.lazy-rspec/store/`.
+
+### Sharing between machines
+
+Nothing in a key or record depends on the machine or the checkout path:
+
+- Spec keys hash the Ruby version string, `Gemfile.lock`, the named global
+  inputs and the spec file's relative path.
+- Trace and set entries use project-relative paths and content hashes. Paths
+  outside the project are not recorded at all.
+- A cached result does mention absolute paths, in backtraces and example
+  metadata. It is stored with the root it was recorded under and rewritten to
+  the current root when replayed.
+
+The stat cache, `.lazy-rspec/statcache`, is the one machine-local file. It
+sits outside the store and should not be shared.
+
+So a store can be restored into a fresh clone as a CI cache, and stores from
+parallel jobs can be combined:
+
+- `lazy-rspec cache merge DIR...` copies in every record the local store
+  lacks, prelude sets before traces. A record is rejected if it does not
+  decode or its contents do not hash to its name.
+- Concurrent runs may also write to one store directly; `put_if_absent` is
+  atomic.
+
+A shared result is only as trustworthy as the match between environments.
+Anything that differs between machines and affects results, but is not a
+project file, has to be named with `--global-env` or `--global-file`.
+
+### Pruning
+
+`lazy-rspec cache prune [--keep-days N]` removes:
+
+- traces not written or served within N days (default 30). A cache hit
+  touches the trace and its prelude set;
+- traces beyond the newest 16 for a spec file, which lookups never reach;
+- prelude sets no remaining trace refers to, once they are a day old. The
+  day's grace protects a set whose first trace a running job is about to
+  store.
+
+`lazy-rspec run` prunes with the defaults once a day. Pruning racing with a
+run can at worst leave a trace whose prelude set is gone; that trace never
+matches, and the next run that stores a trace re-creates the set.
 
 ## Run flow
 
@@ -365,7 +412,7 @@ changed.
    verification, cached result reporting.
 4. **Rails (done).** Zeitwerk, disabling bootsnap and eager loading, schema inputs,
    autoload directory handling. Tested against a generated Rails app.
-5. **CI sharing.** Relative-path audit, merge of stores from concurrent runs,
+5. **CI sharing (done).** Relative-path audit, merge of stores from concurrent runs,
    pruning.
 6. **Soundness suite and benchmarks.** Mutate, add, delete and rename files
    and assert exactly the affected spec files re-run. Measure tracing

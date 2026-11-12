@@ -15,6 +15,24 @@ module LazyRspec
       dir && File.directory?(dir) ? new(dir) : nil
     end
 
+    # A result may have been recorded in a checkout at another path, on
+    # another machine. Point the absolute paths it mentions, in backtraces
+    # and example metadata, at this checkout.
+    def self.rebase(value, from, to)
+      return value if from.empty? || from == to
+
+      pattern = %r{#{Regexp.escape(from)}(?=[/:]|\z)}
+      rewrite = lambda do |v|
+        case v
+        when String then v.include?(from) ? v.gsub(pattern) { to } : v
+        when Array then v.map(&rewrite)
+        when Hash then v.transform_values(&rewrite)
+        else v
+        end
+      end
+      rewrite.call(value)
+    end
+
     def initialize(dir)
       @dir = dir
     end
@@ -48,7 +66,8 @@ module LazyRspec
     # when the file's scope ends.
     def record(label, passed, frames)
       header = "#{passed ? 'passed' : 'failed'}\n#{label}\n".b
-      File.binwrite(File.join(@dir, "result"), header << Marshal.dump(frames))
+      payload = { root: Dir.pwd, frames: frames }
+      File.binwrite(File.join(@dir, "result"), header << Marshal.dump(payload))
     rescue SystemCallError, TypeError
       nil
     end
@@ -57,8 +76,10 @@ module LazyRspec
 
     # A cached result that cannot be read is simply a miss.
     def load_frames(path)
-      frames = Marshal.load(File.binread(path)) # rubocop:disable Security/MarshalLoad -- our own cache
-      frames.is_a?(Array) ? frames : nil
+      payload = Marshal.load(File.binread(path)) # rubocop:disable Security/MarshalLoad -- our own cache
+      return nil unless payload.is_a?(Hash) && payload[:frames].is_a?(Array)
+
+      Session.rebase(payload[:frames], payload[:root].to_s, Dir.pwd)
     rescue SystemCallError, TypeError, ArgumentError
       nil
     end

@@ -50,3 +50,5 @@ RSpec.configure do |config|
   config.before { @project_dirs = [] }
   config.after { @project_dirs.each { |dir| FileUtils.remove_entry(dir) } }
 end
+
+$LOAD_PATH.unshift File.join(REPO_ROOT, "lib")

@@ -169,6 +169,22 @@ RSpec.describe "lazy-rspec-runner" do
     expect(status).to eq(1)
   end
 
+  it "points cached results recorded elsewhere at this checkout" do
+    require "lazy_rspec/session"
+    frames = [
+      [:example_started, { metadata: { absolute_file_path: "/ci/build/spec/a_spec.rb", line_number: 3 } }],
+      [:example_finished, 1, { exception: { backtrace: ["/ci/build/lib/a.rb:1:in `x'", "/ci/build-tools/y.rb:2"] } }],
+      [:message, "see /ci/build"]
+    ]
+    rebased = LazyRspec::Session.rebase(frames, "/ci/build", "/home/dev/app")
+
+    expect(rebased[0][1][:metadata]).to eq(absolute_file_path: "/home/dev/app/spec/a_spec.rb", line_number: 3)
+    expect(rebased[1][2][:exception][:backtrace])
+      .to eq(["/home/dev/app/lib/a.rb:1:in `x'", "/ci/build-tools/y.rb:2"])
+    expect(rebased[2][1]).to eq("see /home/dev/app")
+    expect(LazyRspec::Session.rebase(frames, "/same", "/same")).to equal(frames)
+  end
+
   it "hands --version to rspec" do
     out, status = lazy(mixed_project, "--version")
     expect(out).to include("rspec-core")

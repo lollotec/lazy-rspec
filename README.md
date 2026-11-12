@@ -9,9 +9,9 @@ Linux only (x86_64 and aarch64), kernel 5.19 or newer. See
 
 ## Status
 
-Milestones 1 to 4 of 6 are implemented: the tracer, the RSpec fork server,
-the result cache and Rails support. Cache sharing between machines, pruning,
-and packaging the binary with the gem are not built yet.
+Milestones 1 to 5 of 6 are implemented: the tracer, the RSpec fork server,
+the result cache, Rails support and cache sharing. Still to do: the
+soundness suite and benchmarks, and packaging the binary with the gem.
 
 ## Usage
 
@@ -63,6 +63,40 @@ a `Gemfile` present the fork server is started through `bundle exec`.
 Tracing makes a Rails boot noticeably slower (about 1.5 s on a small app in
 our test container), so a run that executes most of the suite is slower than
 plain `rspec`. A run where nothing changed skips the boot entirely.
+
+## Sharing the cache in CI
+
+The cache is `.lazy-rspec/store/`. Its contents do not depend on the machine
+or the checkout path, so it can be saved and restored like any CI cache:
+
+1. Restore `.lazy-rspec/store/` from the cache of the target branch.
+2. Run `lazy-rspec run`.
+3. Save `.lazy-rspec/store/` again.
+
+When the suite is split across parallel jobs, have each job upload its store
+and combine them in a final step:
+
+```bash
+lazy-rspec cache merge job-1/store job-2/store job-3/store
+```
+
+Other maintenance commands:
+
+```bash
+lazy-rspec cache stats
+```
+
+```bash
+lazy-rspec cache prune --keep-days 14
+```
+
+`run` prunes traces unused for 30 days by itself, once a day. Do not share
+`.lazy-rspec/statcache`; it is specific to one checkout.
+
+A cached result assumes the environment it was recorded in. If results
+depend on something that differs between machines and is not a project file,
+name it with `--global-env` or `--global-file` so it becomes part of the
+cache key.
 
 ## Build and test
 

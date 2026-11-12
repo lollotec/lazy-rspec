@@ -7,7 +7,7 @@ module LazyRspec
   module Wire
     # Bump when the shape of a frame changes; cached results from another
     # version are then never looked up.
-    VERSION = 1
+    VERSION = 2
     MAX_CAUSE_DEPTH = 5
     SKIPPED_METADATA = %i[
       execution_result block example_group described_class description_args

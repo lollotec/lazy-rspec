@@ -444,6 +444,22 @@ covers 480 more over twelve seeds. Both pass with no stale result and no
 unnecessary re-run. The test covers plain Ruby only; Rails behaviour is
 covered by the scripted scenario in `tests/rails.rs`.
 
+## Packaging
+
+The gem ships two executables. `lazy-rspec-runner` is the Ruby fork server.
+`lazy-rspec` is a small Ruby launcher that finds the supervisor binary and
+execs it, passing the command that starts the fork server with the same Ruby
+and the same copy of the gem. Under `bundle exec` the fork server inherits
+the bundle through `RUBYOPT`.
+
+The binary is found at `$LAZY_RSPEC_BIN`, then `libexec/lazy-rspec` in the
+gem, then `target/release/lazy-rspec` for a source checkout.
+
+- The source gem includes the Rust sources. Its extension step runs
+  `cargo build --release --locked` and installs the result to `libexec/`.
+- A precompiled platform gem carries `libexec/lazy-rspec` and has no
+  extension step.
+
 ## Known limits and risks
 
 - **Untraced inputs.** Database contents, network responses, time and random

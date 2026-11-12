@@ -1,3 +1,5 @@
 target/
 .lazy-rspec/
 Gemfile.lock
+pkg/
+libexec/

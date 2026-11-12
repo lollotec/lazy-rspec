@@ -1,0 +1,29 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# Finds the lazy-rspec supervisor binary and hands over to it, telling it how
+# to start the fork server with this Ruby and this copy of the gem.
+
+require "rbconfig"
+
+abort "lazy-rspec: only Linux is supported" unless RbConfig::CONFIG["host_os"].include?("linux")
+
+root = File.expand_path("..", __dir__)
+candidates = [
+  ENV["LAZY_RSPEC_BIN"],                        # explicit override
+  File.join(root, "libexec/lazy-rspec"),        # installed gem
+  File.join(root, "target/release/lazy-rspec")  # source checkout
+].compact
+binary = candidates.find { |path| File.file?(path) && File.executable?(path) }
+unless binary
+  abort "lazy-rspec: the supervisor binary is missing. Looked in:\n  #{candidates.join("\n  ")}\n" \
+        "In a source checkout, run `cargo build --release`."
+end
+
+# One argument per line, so paths containing spaces survive. When this runs
+# under `bundle exec`, the fork server inherits the bundle through RUBYOPT.
+ENV["LAZY_RSPEC_RUNNER_ARGV"] ||= [
+  RbConfig.ruby, "-I#{File.join(root, 'lib')}", File.join(root, "exe/lazy-rspec-runner")
+].join("\n")
+
+exec(binary, *ARGV)

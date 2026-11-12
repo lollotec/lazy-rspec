@@ -45,9 +45,11 @@ Options for both:
   --stats               Print counters to stderr when done
 
 Options for run:
-  --runner COMMAND      Command that starts the fork server, split on spaces
-                        (default: $LAZY_RSPEC_RUNNER, else lazy-rspec-runner,
-                        through `bundle exec` when the project has a Gemfile)
+  --runner COMMAND      Command that starts the fork server, split on spaces.
+                        Not needed when started through the gem's
+                        `lazy-rspec` executable. (Default otherwise:
+                        $LAZY_RSPEC_RUNNER, else lazy-rspec-runner, through
+                        `bundle exec` when the project has a Gemfile)
   --global-file PATH    File whose contents are an input to every spec even
                         if no spec reads it; repeatable (Gemfile.lock is
                         always included)
@@ -88,7 +90,7 @@ fn parse_args() -> Result<Options, String> {
             print!("{USAGE}");
             std::process::exit(0);
         }
-        _ => return Err("expected `run` or `trace`".into()),
+        _ => return Err("expected `run`, `trace` or `cache`".into()),
     };
     let mut o = Options {
         command,
@@ -267,6 +269,21 @@ fn print_stats(stats: &tracer::Stats, cache: &statcache::StatCache, started: std
 }
 
 fn runner_command(opts: &Options, root: &Path) -> Vec<OsString> {
+    // The gem's launcher passes the command one argument per line, so that
+    // paths containing spaces survive.
+    if opts.runner.is_none() {
+        if let Some(argv) = std::env::var_os("LAZY_RSPEC_RUNNER_ARGV") {
+            let parts: Vec<OsString> = argv
+                .into_vec()
+                .split(|&b| b == b'\n')
+                .filter(|part| !part.is_empty())
+                .map(|part| OsString::from_vec(part.to_vec()))
+                .collect();
+            if !parts.is_empty() {
+                return parts;
+            }
+        }
+    }
     let configured = opts.runner.clone().or_else(|| std::env::var("LAZY_RSPEC_RUNNER").ok());
     match configured {
         Some(cmd) => cmd.split_whitespace().map(OsString::from).collect(),

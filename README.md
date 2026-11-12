@@ -9,15 +9,29 @@ Linux only (x86_64 and aarch64), kernel 5.19 or newer. See
 
 ## Status
 
-All six planned milestones are implemented: the tracer, the RSpec fork
-server, the result cache, Rails support, cache sharing, and a randomised
-soundness suite with benchmarks. Not done: packaging the Rust binary with the
-gem, parallel workers, watch mode, and the S3 and DynamoDB store backends.
+All six planned milestones are implemented, and the gem is packaged with its
+binary. Not done: parallel workers, watch mode, and the S3 and DynamoDB
+store backends. The gem is not published to rubygems.org.
+
+## Install
+
+Add the gem to your `Gemfile`:
+
+```ruby
+group :development, :test do
+  gem "lazy_rspec", git: "https://github.com/pweldon/lazy-rspec"
+end
+```
+
+Installing from source compiles the supervisor, a Rust binary, so it needs a
+[Rust toolchain](https://rustup.rs) and takes about 20 seconds. To avoid
+that on other machines, build a precompiled gem once (see Packaging below)
+and install that.
 
 ## Usage
 
 ```bash
-lazy-rspec run -- spec/models --format documentation
+bundle exec lazy-rspec run -- spec/models --format documentation
 ```
 
 Everything after `--` is passed to RSpec. The first run executes every spec
@@ -32,23 +46,16 @@ A summary goes to stderr:
 lazy-rspec: 212 spec files: 209 unchanged and replayed from cache, 3 run
 ```
 
-Until the binary ships with the gem, tell it how to start the fork server:
-
-```bash
-target/release/lazy-rspec run --runner "ruby -I/path/to/lazy-rspec/lib /path/to/lazy-rspec/exe/lazy-rspec-runner" -- spec
-```
-
 What is never cached: failing files, runs with example filters (`file:line`,
 `--tag`, focus), and files that modify their own inputs. Inputs the tracer
 cannot see, such as database contents, network responses and the clock, do
 not invalidate anything; name extra files and environment variables with
 `--global-file` and `--global-env`. The cache lives in `.lazy-rspec/`; delete
-it to start over.
+it to start over. `lazy-rspec --help` lists every option.
 
 ## Rails
 
-Add the gem to the `development, test` group and run from the app root; with
-a `Gemfile` present the fork server is started through `bundle exec`.
+Run `bundle exec lazy-rspec run` from the app root.
 
 - Eager loading and bootsnap are switched off for the run, whatever
   `config/environments/test.rb` and `CI` say.
@@ -129,30 +136,42 @@ The Rust end-to-end tests need `cc` and `ruby` (with `rspec-core`) on `PATH`,
 and the Rails test needs the `rails`, `rspec-rails` and `sqlite3` gems. Cases
 whose tools are missing are skipped.
 
-## Running specs through the fork server
-
-`lazy-rspec-runner` takes the same arguments as `rspec`. It boots the spec
-helper once and runs each spec file in its own forked process:
+## Packaging
 
 ```bash
-ruby -Ilib exe/lazy-rspec-runner spec/models --format documentation
+rake gem:source
 ```
 
-Run it under the tracer to see which files each spec file depends on:
+builds `pkg/lazy_rspec.gem`, which compiles the binary when installed.
 
 ```bash
-target/release/lazy-rspec trace --stats -- ruby -Ilib exe/lazy-rspec-runner
+rake gem:native
 ```
 
-The report then has one scope per spec file, plus the root scope holding
-everything read while booting.
+builds `pkg/lazy_rspec-native.gem` for this machine's architecture with the
+binary inside, so installing it needs no Rust toolchain. The binary links
+against the build machine's glibc; build it on the oldest distribution you
+need to support.
+
+In a source checkout the `lazy-rspec` executable uses
+`target/release/lazy-rspec`, and `LAZY_RSPEC_BIN` overrides the location.
+
+## Running the pieces separately
+
+`lazy-rspec-runner` is the fork server on its own. It takes the same
+arguments as `rspec`, boots the spec helper once and runs each spec file in
+its own forked process, without tracing or caching:
+
+```bash
+bundle exec lazy-rspec-runner spec/models --format documentation
+```
 
 ## Inspecting dependencies
 
 `trace` runs any command and reports what it read, without caching anything:
 
 ```bash
-target/release/lazy-rspec trace --stats -- ruby main.rb
+bundle exec lazy-rspec trace --stats -- ruby main.rb
 ```
 
 It runs the command, exits with its status, and writes a report to

@@ -462,6 +462,30 @@ gem, then `target/release/lazy-rspec` for a source checkout.
 
 ## Known limits and risks
 
+- **Signals.** While a traced syscall waits for the supervisor to pick up its
+  notification, the wait is interruptible. If a signal with a handler
+  arrives in that window, and the handler was installed without `SA_RESTART`
+  (Ruby installs its handlers that way), the syscall fails with `EINTR`.
+  Programs do not expect that from `open` or `stat`: Ruby raises
+  `Errno::EINTR` from `File.read`, and `File.exist?` returns false for a file
+  that exists. `SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV` closes the window
+  only after the supervisor has received the notification.
+  - Measured with a signal every 200 µs: 0.5% of traced `stat` calls failed
+    (5.5% on a kernel without `SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP`), against
+    none untraced. The window is about a microsecond per traced syscall.
+  - Ruby 3.3 and newer do not signal themselves in normal operation, so a
+    suite is exposed only when something sends the test process a signal it
+    traps: a signal-based sampling profiler, or `trap` handlers under load.
+  - Ruby 3.2 and older schedule threads with timer signals. The first CI
+    run on Ruby 3.2 hung in the Rails test, most likely from this, though
+    that cause was inferred and not confirmed. The gem requires Ruby 3.3.
+  - A handler installed with `SA_RESTART` is safe: the kernel restarts the
+    syscall and the supervisor is notified again. Every notification,
+    markers included, is handled idempotently for that reason.
+  - Removing the limit needs a different interception mechanism. Under
+    ptrace with a seccomp filter the tracee stops in a state signals cannot
+    interrupt. That backend is not built; it would cost more per syscall.
+
 - **Untraced inputs.** Database contents, network responses, time and random
   seeds are not observed. Specs that depend on them can be wrongly skipped.
   A per-file opt-out marks a spec as never cacheable.

@@ -382,3 +382,39 @@ fn attributes_rspec_files_run_by_the_fork_server() {
     assert_ne!(second[""].set_hash, third[""].set_hash);
     assert_eq!(second["spec/calc_spec.rb"].set_hash, third["spec/calc_spec.rb"].set_hash);
 }
+
+/// Compile a C fixture into the project directory and return its path.
+fn compile_fixture(dir: &Path, name: &str) -> PathBuf {
+    let exe = dir.join(".lazy-rspec-test-bin");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name);
+    let cc = Command::new("cc").args(["-O0", "-pthread", "-o"]).arg(&exe).arg(&source).status().unwrap();
+    assert!(cc.success());
+    exe
+}
+
+#[test]
+fn notifications_repeated_after_a_signal_are_handled_once() {
+    if !have("cc") {
+        skip("no C compiler");
+        return;
+    }
+    // A signal that lands while a traced syscall waits for the supervisor
+    // makes the kernel restart the syscall, so the supervisor is notified
+    // again. Scopes must still open once and close once, and each must hold
+    // exactly its own accesses.
+    let files: Vec<(String, String)> = (0..20).map(|i| (format!("data/{i}.txt"), format!("{i}\n"))).collect();
+    let refs: Vec<(&str, &str)> = files.iter().map(|(p, c)| (p.as_str(), c.as_str())).collect();
+    let dir = project("signals", &refs);
+    let exe = compile_fixture(&dir, "signals.c");
+
+    let (code, report) = trace(&dir, &[exe.to_str().unwrap()]);
+    assert_eq!(code, 0, "a traced syscall failed, or a child crashed");
+    // `parse` has already rejected any scope reported twice.
+    assert_eq!(report.len(), 21, "twenty scopes and the root: {:?}", report.keys());
+    for i in 0..20 {
+        let scope = &report[&format!("scope-{i}")];
+        assert_eq!(kind(scope, &format!("data/{i}.txt")), "file");
+        assert_eq!(kind(scope, &format!("missing-{i}")), "absent");
+        assert_eq!(scope.inputs.len(), 2, "scope {i}: {:?}", scope.inputs.keys());
+    }
+}

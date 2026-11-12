@@ -51,6 +51,8 @@ pub struct RunSink<'s> {
     path_memo: HashMap<(Vec<u8>, Access), State>,
     set_memo: HashMap<[u8; 32], bool>,
     touched_sets: HashSet<[u8; 32]>,
+    /// The plan request already answered, if any.
+    planned_request: Option<Vec<u8>>,
     pub summary: Summary,
 }
 
@@ -74,12 +76,18 @@ impl<'s> RunSink<'s> {
             path_memo: HashMap::new(),
             set_memo: HashMap::new(),
             touched_sets: HashSet::new(),
+            planned_request: None,
             summary: Summary::default(),
         }
     }
 
     fn plan(&mut self, ctx: &mut Ctx) -> io::Result<()> {
         let request = std::fs::read(self.run_dir.join("plan-request"))?;
+        // The marker is repeated if a signal interrupted the runner's probe.
+        // The answer already written still stands.
+        if self.planned_request.as_deref() == Some(&request[..]) {
+            return Ok(());
+        }
         let mut hasher = blake3::Hasher::new();
         hasher.update(KEY_VERSION);
         for (name, value) in &self.global_inputs {
@@ -123,7 +131,9 @@ impl<'s> RunSink<'s> {
             }
             response.push(b'\n');
         }
-        std::fs::write(self.run_dir.join("plan-response"), response)
+        std::fs::write(self.run_dir.join("plan-response"), response)?;
+        self.planned_request = Some(request);
+        Ok(())
     }
 
     fn spec_key(&self, label: &[u8]) -> String {

@@ -9,8 +9,9 @@ use std::os::fd::RawFd;
 const SECCOMP_SET_MODE_FILTER: c_ulong = 1;
 const SECCOMP_FILTER_FLAG_NEW_LISTENER: c_ulong = 1 << 3;
 /// Linux 5.19. Once the supervisor has received a notification, only fatal
-/// signals interrupt the tracee. Without it Ruby's timer signals would
-/// restart the syscall and produce duplicate notifications.
+/// signals interrupt the tracee. Without it a signal makes the traced
+/// syscall fail with EINTR, which programs do not expect from open or stat:
+/// under a stream of signals Ruby raises Errno::EINTR from File.read.
 const SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV: c_ulong = 1 << 5;
 
 const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
@@ -158,7 +159,6 @@ pub fn build_filter(traced: &[Traced]) -> Vec<sock_filter> {
 }
 
 /// Install the filter on the calling thread and return the listener fd.
-/// The filter is inherited by every thread and process created afterwards.
 pub fn install(filter: &[sock_filter]) -> io::Result<RawFd> {
     let prog = sock_fprog { len: filter.len() as u16, filter: filter.as_ptr() as *mut _ };
     // SAFETY: plain syscalls; `prog` outlives the call.

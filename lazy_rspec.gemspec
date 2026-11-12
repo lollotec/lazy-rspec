@@ -14,7 +14,9 @@ Gem::Specification.new do |spec|
                      "whose inputs are unchanged, replaying their cached results. Linux only."
   spec.authors = ["lazy-rspec contributors"]
   spec.license = "MIT"
-  spec.required_ruby_version = ">= 3.1"
+  # Ruby 3.2 and older schedule threads with signals, which can make a traced
+  # file call fail. See "Signals" in DESIGN.md.
+  spec.required_ruby_version = ">= 3.3"
 
   spec.files = Dir["lib/**/*.rb", "exe/*", "README.md", "DESIGN.md"]
   spec.bindir = "exe"

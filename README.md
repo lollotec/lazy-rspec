@@ -4,7 +4,7 @@ Run only the RSpec files whose inputs changed. lazy-rspec traces the system
 calls a spec makes, hashes every project file it consulted, and will skip the
 spec next time if those hashes are unchanged.
 
-Linux only (x86_64 and aarch64), kernel 5.19 or newer. See
+Linux only (x86_64 and aarch64), kernel 5.19 or newer; Ruby 3.3 or newer. See
 [DESIGN.md](DESIGN.md) for the architecture and milestones.
 
 ## Status
@@ -73,6 +73,16 @@ our test container), and each spec file that runs costs about 9 ms more than
 under `rspec`. A run that executes most of the suite is therefore slower
 than plain `rspec`; a run where nothing changed skips the boot entirely.
 Figures are in the design's Performance section.
+
+## Known limitation: signals
+
+If the test process receives a signal that it traps while it is opening or
+stat-ing a file, that one call can fail under lazy-rspec: `File.read` raises
+`Errno::EINTR`, or `File.exist?` returns false. The window is about a
+microsecond per file call, so ordinary suites are not affected, but a
+signal-based sampling profiler running inside the suite will hit it. Ruby
+3.2 and older signal themselves constantly and are not supported. Details
+are under "Known limits and risks" in the design.
 
 ## Sharing the cache in CI
 

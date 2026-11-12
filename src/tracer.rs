@@ -266,6 +266,16 @@ impl<'a, S: Sink> Tracer<'a, S> {
                 self.stats.unreadable += 1;
                 return Ok(());
             };
+            // A signal can interrupt the probe after it has been handled;
+            // the process then repeats it. The scope is already open.
+            let repeated = self
+                .scope_roots
+                .get(&tgid)
+                .and_then(|id| self.scopes.get(id))
+                .is_some_and(|scope| scope.label == label);
+            if repeated {
+                return Ok(());
+            }
             let id = self.next_scope;
             self.next_scope += 1;
             self.scopes.insert(id, Scope::new(label.to_vec()));

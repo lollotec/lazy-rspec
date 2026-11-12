@@ -37,7 +37,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ruby: ["3.2", "3.3", "3.4"]
+        ruby: ["3.3", "3.4", "4.0"]
     env:
       # A test whose tools are missing fails instead of skipping.
       LAZY_RSPEC_NO_SKIP: "1"

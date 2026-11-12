@@ -362,19 +362,48 @@ Tested against Rails 8.1 with rspec-rails and SQLite.
 
 ## Performance
 
-Measured in the development container, on a seven-spec-file Rails app:
+All figures are from the development container (4 cores, Linux 6.18). Treat
+them as ratios, not absolutes.
+
+### Plain Ruby, synthetic
+
+`bench/synthetic.rb` generates 200 spec files, each requiring a shared
+library and three of its own, with four examples per file.
+
+| Run | No work per file | 20 ms work per file |
+|---|---|---|
+| `rspec` | 0.36 s | 4.56 s |
+| Fork server alone, no tracing | 1.68 s | 6.06 s |
+| `lazy-rspec run`, empty cache | 2.12 s | 6.34 s |
+| `lazy-rspec run`, nothing changed | 0.23 s | 0.22 s |
+| `lazy-rspec run`, one library edited | 0.30 s | 0.30 s |
+| `lazy-rspec run`, one spec file edited | 0.30 s | 0.34 s |
+| `lazy-rspec run`, shared library edited | 2.01 s | 6.25 s |
+
+- Running a spec file costs about 9 ms more than under `rspec`: roughly 7 ms
+  to fork, load and report, and 2 ms of tracing.
+- A run with everything cached costs about 0.2 s whatever the suite size
+  here: starting Ruby, loading rspec-core, verifying 200 traces and
+  replaying them.
+- The fork server loads RSpec's expectation and mocking libraries once,
+  before the first fork. Leaving that to each child cost another 40 ms per
+  spec file.
+
+### Rails
+
+A seven-spec-file Rails 8.1 app:
 
 | Run | Wall time |
 |---|---|
-| `bundle exec rspec` | 1.1 s |
-| `lazy-rspec run`, nothing cached | 2.6 s |
-| `lazy-rspec run`, three files to run | 2.2 s |
+| `bundle exec rspec` (bootsnap warm) | 0.8 to 1.4 s |
+| `lazy-rspec run`, empty cache | 2.9 s |
+| `lazy-rspec run`, three files to run | 2.4 s |
 | `lazy-rspec run`, everything cached | 0.4 s |
 
 Booting Rails without bootsnap makes about 118,000 traced syscalls, 96% of
-them for gem and Ruby files outside the project. Each costs a round trip to
-the supervisor, about 13 µs here, which is where the extra 1.5 s goes. That
-cost is paid once per run that has anything to run. Two things keep it down:
+them for gem and Ruby files outside the project. Each is a round trip to the
+supervisor, about 13 µs here, which adds roughly 1.5 s to the boot. That is
+paid once per run that has anything to run. Two things keep it down:
 
 - `SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP` (Linux 6.6) hands the CPU directly
   between tracee and supervisor. It halved traced boot time. Older kernels
@@ -383,8 +412,37 @@ cost is paid once per run that has anything to run. Two things keep it down:
   dropped before any per-task work.
 
 The harness pays off when the time saved by skipped spec files exceeds the
-tracing cost of booting. On a suite this small it does not, unless nothing
-changed.
+slower boot plus 9 ms per file that does run. On a small suite it does not,
+unless nothing changed.
+
+## Soundness testing
+
+`tests/soundness.rs` generates a project with a known dependency graph: spec
+files require libraries that require each other, read data files, test
+optional files for existence, and glob a directory. Each spec writes the
+value it computed from those inputs into its example description, so its
+output is a fingerprint of what it saw.
+
+After each random mutation the test checks:
+
+- **Soundness.** The cached run prints exactly what a from-scratch run
+  prints. A spec wrongly served from cache would show a stale value.
+- **Precision.** The spec files re-run are exactly those whose inputs are in
+  a state not seen before. A mutation that restores an earlier state must be
+  served by the trace recorded then.
+
+Mutations: edit a library's value, add a comment to one, rewrite one with
+identical contents, edit a data file, create or delete an optional file,
+edit an optional file's contents, add or remove a globbed file, edit a
+globbed file's contents, add, edit or remove a file that shadows a library
+earlier on the load path, edit a spec file, edit an unrelated file. Edits
+keep file sizes constant and follow the previous run immediately, which
+exercises the stat cache's handling of racy timestamps.
+
+The default run covers 90 mutations over three seeds. The ignored soak test
+covers 480 more over twelve seeds. Both pass with no stale result and no
+unnecessary re-run. The test covers plain Ruby only; Rails behaviour is
+covered by the scripted scenario in `tests/rails.rs`.
 
 ## Known limits and risks
 
@@ -414,6 +472,6 @@ changed.
    autoload directory handling. Tested against a generated Rails app.
 5. **CI sharing (done).** Relative-path audit, merge of stores from concurrent runs,
    pruning.
-6. **Soundness suite and benchmarks.** Mutate, add, delete and rename files
+6. **Soundness suite and benchmarks (done).** Mutate, add, delete and rename files
    and assert exactly the affected spec files re-run. Measure tracing
    overhead and no-change run time.

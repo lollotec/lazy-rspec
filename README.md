@@ -9,9 +9,10 @@ Linux only (x86_64 and aarch64), kernel 5.19 or newer. See
 
 ## Status
 
-Milestones 1 to 5 of 6 are implemented: the tracer, the RSpec fork server,
-the result cache, Rails support and cache sharing. Still to do: the
-soundness suite and benchmarks, and packaging the binary with the gem.
+All six planned milestones are implemented: the tracer, the RSpec fork
+server, the result cache, Rails support, cache sharing, and a randomised
+soundness suite with benchmarks. Not done: packaging the Rust binary with the
+gem, parallel workers, watch mode, and the S3 and DynamoDB store backends.
 
 ## Usage
 
@@ -61,8 +62,10 @@ a `Gemfile` present the fork server is started through `bundle exec`.
   ignored.
 
 Tracing makes a Rails boot noticeably slower (about 1.5 s on a small app in
-our test container), so a run that executes most of the suite is slower than
-plain `rspec`. A run where nothing changed skips the boot entirely.
+our test container), and each spec file that runs costs about 9 ms more than
+under `rspec`. A run that executes most of the suite is therefore slower
+than plain `rspec`; a run where nothing changed skips the boot entirely.
+Figures are in the design's Performance section.
 
 ## Sharing the cache in CI
 
@@ -110,6 +113,16 @@ cargo test
 
 ```bash
 bundle exec rspec
+```
+
+A longer randomised soundness soak, and a benchmark on a generated project:
+
+```bash
+cargo test --release --test soundness -- --ignored
+```
+
+```bash
+ruby bench/synthetic.rb 200 20
 ```
 
 The Rust end-to-end tests need `cc` and `ruby` (with `rspec-core`) on `PATH`,

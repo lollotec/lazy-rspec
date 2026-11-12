@@ -88,6 +88,17 @@ module LazyRspec
       Rails.prepare if names.include?("rails_helper")
       @config.requires = names
       Rails.verify
+      load_frameworks
+    end
+
+    # RSpec loads its expectation and mocking libraries when the first
+    # example group is defined. Left alone, that would happen afresh in
+    # every child; doing it here pays the cost once.
+    def load_frameworks
+      groups = RSpec::Core::ExampleGroup
+      return unless groups.respond_to?(:ensure_example_groups_are_configured)
+
+      groups.ensure_example_groups_are_configured
     end
 
     def spec_files

@@ -34,6 +34,8 @@ pub struct Summary {
     pub stored: usize,
     /// Passing runs not stored because an input changed while they ran.
     pub unstable: usize,
+    /// One of the inputs that changed, to help find the cause.
+    pub unstable_example: Option<String>,
     /// Why nothing is being cached this run, if so.
     pub uncacheable: Option<String>,
 }
@@ -54,7 +56,8 @@ pub struct RunSink<'s> {
 struct Prelude {
     hash: [u8; 32],
     entries: Vec<Entry>,
-    stable: bool,
+    /// A prelude input that changed while the suite booted, if any.
+    unstable: Option<Vec<u8>>,
     stored: bool,
 }
 
@@ -227,7 +230,7 @@ impl Sink for RunSink<'_> {
             self.prelude = Some(Prelude {
                 hash: set_hash(&pairs),
                 entries,
-                stable: report.unstable == 0,
+                unstable: report.unstable.first().cloned(),
                 stored: false,
             });
             return Ok(());
@@ -243,9 +246,10 @@ impl Sink for RunSink<'_> {
         if stats.unreadable > 0 {
             return Ok(());
         }
-        let prelude_stable = self.prelude.as_ref().is_some_and(|p| p.stable);
-        if report.unstable > 0 || !prelude_stable {
+        let prelude_unstable = self.prelude.as_ref().and_then(|p| p.unstable.clone());
+        if let Some(path) = report.unstable.first().cloned().or(prelude_unstable) {
             self.summary.unstable += 1;
+            self.summary.unstable_example.get_or_insert_with(|| String::from_utf8_lossy(&path).into_owned());
             return Ok(());
         }
         self.store_trace(report.label, entries, result)

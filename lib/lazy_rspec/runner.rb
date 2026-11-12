@@ -5,6 +5,7 @@ require "lazy_rspec"
 require "lazy_rspec/child_reporter"
 require "lazy_rspec/replay"
 require "lazy_rspec/session"
+require "lazy_rspec/rails"
 
 module LazyRspec
   # Loads the spec helper once, then runs every spec file in its own forked
@@ -71,10 +72,7 @@ module LazyRspec
       @config.output_stream = @out if @config.output_stream == $stdout
       options.configure(@config)
       @config.backtrace_exclusion_patterns << OWN_FRAMES
-      # RSpec only falls back to the default path when invoked as `rspec`.
-      if @config.files_to_run.empty? && options.options[:files_or_directories_to_run].to_a.empty?
-        @config.files_or_directories_to_run = [@config.default_path]
-      end
+      @explicit_files = !options.options[:files_or_directories_to_run].to_a.empty?
     end
 
     # Load the helper in the parent so its cost is paid once and its file
@@ -87,10 +85,16 @@ module LazyRspec
                   File.file?(File.join(@config.default_path, "#{name}.rb"))
                 end.first(1)
               end
+      Rails.prepare if names.include?("rails_helper")
       @config.requires = names
+      Rails.verify
     end
 
     def spec_files
+      # RSpec only falls back to the default path when invoked as `rspec`.
+      if !@explicit_files && @config.files_to_run.empty?
+        @config.files_or_directories_to_run = [@config.default_path]
+      end
       files = @config.files_to_run
       # Touch the ordering so a random seed is reported, as `rspec` would.
       @world.ordered_example_groups

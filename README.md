@@ -9,10 +9,9 @@ Linux only (x86_64 and aarch64), kernel 5.19 or newer. See
 
 ## Status
 
-Milestones 1 to 3 of 6 are implemented: the tracer, the RSpec fork server and
-the result cache. Plain Ruby projects work end to end. Rails support, cache
-sharing between machines, and packaging the binary with the gem are not built
-yet.
+Milestones 1 to 4 of 6 are implemented: the tracer, the RSpec fork server,
+the result cache and Rails support. Cache sharing between machines, pruning,
+and packaging the binary with the gem are not built yet.
 
 ## Usage
 
@@ -45,6 +44,26 @@ not invalidate anything; name extra files and environment variables with
 `--global-file` and `--global-env`. The cache lives in `.lazy-rspec/`; delete
 it to start over.
 
+## Rails
+
+Add the gem to the `development, test` group and run from the app root; with
+a `Gemfile` present the fork server is started through `bundle exec`.
+
+- Eager loading and bootsnap are switched off for the run, whatever
+  `config/environments/test.rb` and `CI` say.
+- Editing a model, controller, view or locale file re-runs the spec files
+  that loaded it. Editing something Rails reads while booting (an
+  initializer, `db/schema.rb`, any helper module) re-runs everything.
+- Adding a file under `app/` or `lib/` re-runs nothing by itself. See
+  `--autoload-dir` in `lazy-rspec --help` and the Rails section of the design
+  for the trade-off.
+- Database contents are not tracked. `storage/`, `tmp/` and `log/` are
+  ignored.
+
+Tracing makes a Rails boot noticeably slower (about 1.5 s on a small app in
+our test container), so a run that executes most of the suite is slower than
+plain `rspec`. A run where nothing changed skips the boot entirely.
+
 ## Build and test
 
 ```bash
@@ -59,8 +78,9 @@ cargo test
 bundle exec rspec
 ```
 
-The Rust end-to-end tests need `cc` and `ruby` (with `rspec-core`) on `PATH`
-and skip the cases that use them when they are missing.
+The Rust end-to-end tests need `cc` and `ruby` (with `rspec-core`) on `PATH`,
+and the Rails test needs the `rails`, `rspec-rails` and `sqlite3` gems. Cases
+whose tools are missing are skipped.
 
 ## Running specs through the fork server
 

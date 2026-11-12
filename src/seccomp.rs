@@ -185,6 +185,18 @@ pub fn install(filter: &[sock_filter]) -> io::Result<RawFd> {
     }
 }
 
+const SECCOMP_IOCTL_NOTIF_SET_FLAGS: c_ulong = 0x4008_2104;
+const SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP: u64 = 1;
+
+/// Ask the kernel to hand the CPU straight to the supervisor when a tracee
+/// raises a notification, and back again on the reply. This removes most of
+/// the scheduling delay from each round trip. Linux 6.6; older kernels
+/// reject the request and tracing works without it.
+pub fn enable_sync_wakeup(listener: RawFd) -> bool {
+    // SAFETY: the ioctl takes its flags by value.
+    unsafe { libc::ioctl(listener, SECCOMP_IOCTL_NOTIF_SET_FLAGS, SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP) == 0 }
+}
+
 /// Block until a notification arrives.
 pub fn recv(listener: RawFd) -> io::Result<Notif> {
     // The kernel rejects a struct that is not zeroed.

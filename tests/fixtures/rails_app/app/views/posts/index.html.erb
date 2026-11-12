@@ -1,0 +1,6 @@
+<h1><%= t("posts.heading") %></h1>
+<ul>
+<% @posts.each do |post| %>
+  <li><%= shout(post.title) %> - <%= post.summary %></li>
+<% end %>
+</ul>

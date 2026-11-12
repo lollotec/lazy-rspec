@@ -13,7 +13,7 @@
 
 use crate::paths::{normalize, Policy};
 use crate::seccomp::{self, Access as SyscallAccess, Notif, Traced};
-use crate::state::{state_of, Access, State};
+use crate::state::{state_of, Access, Kind, State};
 use crate::statcache::StatCache;
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -91,7 +91,7 @@ pub struct ScopeReport {
     /// Inputs that changed on disk after the scope first looked at them. The
     /// recorded state may then differ from what the scope actually saw, so
     /// such a report must not be used to justify skipping work.
-    pub unstable: usize,
+    pub unstable: Vec<Vec<u8>>,
 }
 
 /// Receives closed scopes and any marker the tracer does not handle itself.
@@ -209,6 +209,12 @@ impl<'a, S: Sink> Tracer<'a, S> {
                 None => return Ok(()),
             },
         };
+        // Most accesses are to gems and the Ruby install. Recognise those
+        // from the raw string and skip the per-task bookkeeping entirely.
+        if raw[0] == b'/' && self.policy.surely_outside(&raw) {
+            self.stats.outside_root += 1;
+            return Ok(());
+        }
         let Some((procfd, scope)) = self.task(n) else {
             self.stats.unreadable += 1;
             return Ok(());
@@ -359,7 +365,7 @@ impl<'a, S: Sink> Tracer<'a, S> {
         let mut paths: Vec<(Vec<u8>, (u8, i64))> = scope.paths.into_iter().collect();
         paths.sort();
         let mut report =
-            ScopeReport { label: scope.label, inputs: Vec::new(), outputs: Vec::new(), unstable: 0 };
+            ScopeReport { label: scope.label, inputs: Vec::new(), outputs: Vec::new(), unstable: Vec::new() };
         for (path, (flags, first_access)) in paths {
             if flags & F_WRITE != 0 && flags & F_READ_FIRST == 0 {
                 report.outputs.push(path);
@@ -367,13 +373,17 @@ impl<'a, S: Sink> Tracer<'a, S> {
             }
             let access = Access {
                 contents: flags & (F_READ | F_EXEC) != 0,
-                listing: flags & (F_READ | F_LIST) != 0,
+                listing: flags & (F_READ | F_LIST) != 0 && !self.policy.is_autoload_dir(&path),
             };
             let state = state_of(self.policy, self.cache, &path, access);
             // A path the scope read and then wrote is an input it changed
             // itself; its state now is not the state the scope started from.
-            if flags & F_WRITE != 0 || changed_since(self.policy, &path, first_access) {
-                report.unstable += 1;
+            // A path only checked for existence has no content to go stale.
+            let has_content = matches!(state.kind, Kind::File | Kind::DirListing);
+            if flags & F_WRITE != 0
+                || (has_content && changed_since(self.policy, &path, first_access))
+            {
+                report.unstable.push(path.clone());
             }
             report.inputs.push(Input { path, state, flags });
         }

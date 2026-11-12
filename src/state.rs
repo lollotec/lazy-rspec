@@ -148,14 +148,21 @@ fn state_of_target(
     State { kind: Kind::File, digest }
 }
 
-/// Hash of a directory's sorted entry names, leaving out ignored paths so
-/// that, for example, creating `tmp/` does not change the root's listing.
+/// Spec files are left out of directory listings. Which spec files exist is
+/// not an input to any one of them, and each is tracked by its own contents.
+/// Without this, anything that globs the spec directory while the suite
+/// boots (rspec-rails does) would make adding a spec file re-run them all.
+const SPEC_FILE_SUFFIX: &[u8] = b"_spec.rb";
+
+/// Hash of a directory's sorted entry names, leaving out spec files and
+/// ignored paths, so that, for example, creating `tmp/` does not change the
+/// root's listing.
 fn hash_listing(policy: &Policy, rel: &[u8]) -> io::Result<[u8; 32]> {
     let mut names: Vec<Vec<u8>> = Vec::new();
     for entry in std::fs::read_dir(policy.absolute(rel))? {
         let name = entry?.file_name().as_bytes().to_vec();
         let child = if rel == b"." { name.clone() } else { [rel, b"/", &name[..]].concat() };
-        if !policy.is_ignored(&child) {
+        if !policy.is_ignored(&child) && !name.ends_with(SPEC_FILE_SUFFIX) {
             names.push(name);
         }
     }

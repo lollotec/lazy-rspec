@@ -160,7 +160,7 @@ directory and as an existence check of anything else.
   individually. They are covered by the global key. Path gems inside the
   project root are tracked normally.
 - Configurable ignore list, defaulting to `tmp/`, `log/`, `coverage/`,
-  `.lazy-rspec/` and `.git/`. `.git/` is ignored because tools that shell out
+  `storage/`, `.lazy-rspec/` and `.git/`. `.git/` is ignored because tools that shell out
   to git read its index, which changes on every commit.
 
 ### Merkle structure
@@ -277,34 +277,76 @@ output on stdout untouched.
 
 ## Rails support
 
-- The harness disables eager loading. With eager loading every app file is
-  consulted at boot, lands in the prelude, and any change invalidates every
-  spec. The gem's Railtie sets `config.eager_load = false` in
-  `before_initialize`, overriding `config/environments/test.rb` (whose Rails
-  default turns eager loading on when `CI` is set). After boot the fork server
-  checks the setting and aborts if something turned it back on.
-- The harness disables bootsnap by setting `DISABLE_BOOTSNAP=1` in the fork
-  server's environment before the app boots. Every `require` and autoload then
-  reads its source file directly, so dependencies are always visible to the
-  tracer and no bootsnap cache state can affect results. The cost is a slower
-  boot, paid once per run because specs fork from the booted server.
-- ActiveRecord connections are re-established in each forked child.
-- `before(:suite)` hooks run once in the fork server.
-- `db/schema.rb` or `db/structure.sql` and `db/migrate/` are global inputs by
-  default.
+Tested against Rails 8.1 with rspec-rails and SQLite.
+
+- **Eager loading is forced off.** With eager loading every app file is read
+  while the app boots, lands in the prelude, and any change invalidates every
+  spec. Before loading `rails_helper` the runner defines a Railtie whose
+  `before_initialize` hook sets `config.eager_load = false`. The hook runs
+  after `config/environments/test.rb`, whose generated default turns eager
+  loading on when `CI` is set. After boot the runner checks the setting and
+  aborts if it is on.
+- **bootsnap is disabled.** `lazy-rspec run` sets `DISABLE_BOOTSNAP=1`, so
+  every `require` and autoload reads its source file directly and no cache
+  under `tmp/` can stand in for a file access. `lazy-rspec trace` does not set
+  it.
+- **Autoload directories.** Zeitwerk lists every directory under `app/` while
+  the app boots. Tracking those listings would put "a file was added under
+  app/" into every spec's inputs. For directories named with `--autoload-dir`
+  (default `app` and `lib` when `config/application.rb` exists) a listing
+  counts only as "the directory exists". Each file a spec actually loads is
+  still tracked by content, so edits, deletions and renames are caught. The
+  accepted gap: a new file there does not invalidate specs that would now
+  resolve a constant to it, and code that globs those directories itself does
+  not notice additions.
+- **Spec files are left out of every directory listing.** rspec-rails globs
+  `spec/**/*_spec.rb` during boot. Which spec files exist is not an input to
+  any one of them, and each is tracked by its own contents. Any other new
+  file under `spec/`, such as a support file, still re-runs everything.
+- **`storage/` is ignored by default,** alongside `tmp/` and `log/`. It holds
+  SQLite databases, which change during every run.
+- **Forking.** ActiveRecord re-establishes its connections in each child
+  without help from the runner. `before(:suite)` hooks run once in the fork
+  server.
+- **Files Rails loads at boot are shared inputs.** `db/schema.rb` when the
+  helper loads it, initializers, routes, and every module under
+  `app/helpers` are read before the first fork, so editing one re-runs every
+  spec.
+
+## Performance
+
+Measured in the development container, on a seven-spec-file Rails app:
+
+| Run | Wall time |
+|---|---|
+| `bundle exec rspec` | 1.1 s |
+| `lazy-rspec run`, nothing cached | 2.6 s |
+| `lazy-rspec run`, three files to run | 2.2 s |
+| `lazy-rspec run`, everything cached | 0.4 s |
+
+Booting Rails without bootsnap makes about 118,000 traced syscalls, 96% of
+them for gem and Ruby files outside the project. Each costs a round trip to
+the supervisor, about 13 µs here, which is where the extra 1.5 s goes. That
+cost is paid once per run that has anything to run. Two things keep it down:
+
+- `SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP` (Linux 6.6) hands the CPU directly
+  between tracee and supervisor. It halved traced boot time. Older kernels
+  work without it.
+- Absolute paths outside the project are recognised from the raw string and
+  dropped before any per-task work.
+
+The harness pays off when the time saved by skipped spec files exceeds the
+tracing cost of booting. On a suite this small it does not, unless nothing
+changed.
 
 ## Known limits and risks
 
 - **Untraced inputs.** Database contents, network responses, time and random
   seeds are not observed. Specs that depend on them can be wrongly skipped.
   A per-file opt-out marks a spec as never cacheable.
-- **Zeitwerk directory listings.** Zeitwerk lists autoload directories at
-  boot, so adding a file to `app/models/` changes a prelude listing hash and
-  invalidates everything. This is correct but imprecise. Planned mitigation,
-  to be validated in milestone 4: for configured autoload directories, ignore
-  the listing and rely on per-file dependencies. Deletions and renames are
-  still caught, because the specs that loaded the file depend on it. The
-  accepted gap is a newly added file that shadows a constant.
+- **New files in autoload directories.** See Rails support above.
+- **Coverage tools.** Children skip `at_exit` handlers, so a tool such as
+  SimpleCov that reports from one does not see their results. Untested.
 - **Isolation differs from plain `rspec`.** Global state no longer leaks
   between spec files, which can expose or hide order-dependent tests.
 - **Sandboxes.** seccomp user-notify does not work under some sandboxes such
@@ -321,7 +363,7 @@ output on stdout untouched.
    integration, attribution by pid.
 3. **Store and skip logic (done).** Store trait, filesystem backend, trace records,
    verification, cached result reporting.
-4. **Rails.** Zeitwerk, disabling bootsnap and eager loading, schema inputs,
+4. **Rails (done).** Zeitwerk, disabling bootsnap and eager loading, schema inputs,
    autoload directory handling. Tested against a generated Rails app.
 5. **CI sharing.** Relative-path audit, merge of stores from concurrent runs,
    pruning.

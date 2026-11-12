@@ -30,6 +30,10 @@ Options for both:
   --root DIR            Project root (default: current directory)
   --ignore PATH         Project-relative path to leave untracked; repeatable
   --no-default-ignores  Do not ignore tmp, log, coverage, .lazy-rspec, .git
+  --autoload-dir PATH   Directory whose listing is not tracked because an
+                        autoloader scans it; repeatable (default: app and lib
+                        when the project has config/application.rb)
+  --no-autoload-dirs    Track every directory listing
   --stats               Print counters to stderr when done
 
 Options for run:
@@ -58,6 +62,8 @@ struct Options {
     out: Option<PathBuf>,
     ignores: Vec<Vec<u8>>,
     default_ignores: bool,
+    autoload_dirs: Vec<Vec<u8>>,
+    default_autoload_dirs: bool,
     stats: bool,
     runner: Option<String>,
     global_files: Vec<String>,
@@ -82,6 +88,8 @@ fn parse_args() -> Result<Options, String> {
         out: None,
         ignores: Vec::new(),
         default_ignores: true,
+        autoload_dirs: Vec::new(),
+        default_autoload_dirs: true,
         stats: false,
         runner: None,
         global_files: vec!["Gemfile.lock".into()],
@@ -107,11 +115,9 @@ fn parse_args() -> Result<Options, String> {
             }
             Some("--root") => o.root = text("--root")?.into(),
             Some("--out") if o.command == Command::Trace => o.out = Some(text("--out")?.into()),
-            Some("--ignore") => {
-                let v = text("--ignore")?.into_bytes();
-                let trimmed = v.strip_suffix(b"/").unwrap_or(&v);
-                o.ignores.push(trimmed.strip_prefix(b"./").unwrap_or(trimmed).to_vec());
-            }
+            Some("--ignore") => o.ignores.push(relative_arg(text("--ignore")?)),
+            Some("--autoload-dir") => o.autoload_dirs.push(relative_arg(text("--autoload-dir")?)),
+            Some("--no-autoload-dirs") => o.default_autoload_dirs = false,
             Some("--no-default-ignores") => o.default_ignores = false,
             Some("--stats") => o.stats = true,
             Some("--runner") => {
@@ -136,6 +142,13 @@ fn parse_args() -> Result<Options, String> {
         o.ignores.extend(paths::DEFAULT_IGNORES.iter().map(|s| s.as_bytes().to_vec()));
     }
     Ok(o)
+}
+
+/// A project-relative path option without `./` or a trailing slash.
+fn relative_arg(value: String) -> Vec<u8> {
+    let v = value.into_bytes();
+    let trimmed = v.strip_suffix(b"/").unwrap_or(&v);
+    trimmed.strip_prefix(b"./").unwrap_or(trimmed).to_vec()
 }
 
 static CHILD: AtomicI32 = AtomicI32::new(0);
@@ -191,6 +204,9 @@ fn supervise<S: tracer::Sink>(
     sink: S,
 ) -> Result<(i32, tracer::Stats, S), String> {
     let child = launch::spawn(command).map_err(|e| e.to_string())?;
+    if std::env::var_os("LAZY_RSPEC_NO_SYNC_WAKEUP").is_none() {
+        seccomp::enable_sync_wakeup(child.listener.as_raw_fd());
+    }
     CHILD.store(child.pid, Ordering::Relaxed);
     install_signals();
 
@@ -299,8 +315,9 @@ fn print_summary(s: &run::Summary) {
         line.push_str(&format!(" (caching is off for this run: {reason})"));
     } else if s.unstable > 0 {
         line.push_str(&format!(
-            " ({} not cached because an input changed while it ran)",
-            s.unstable
+            " ({} not cached because an input changed while it ran, for example {})",
+            s.unstable,
+            s.unstable_example.as_deref().unwrap_or("?")
         ));
     }
     eprintln!("{line}");
@@ -308,7 +325,13 @@ fn print_summary(s: &run::Summary) {
 
 fn run() -> Result<i32, String> {
     let opts = parse_args().map_err(|e| format!("{e}\n\n{USAGE}"))?;
-    let policy = paths::Policy::new(&opts.root, opts.ignores.clone())
+    let mut autoload_dirs = opts.autoload_dirs.clone();
+    if !opts.default_autoload_dirs {
+        autoload_dirs.clear();
+    } else if autoload_dirs.is_empty() && opts.root.join("config/application.rb").exists() {
+        autoload_dirs = vec![b"app".to_vec(), b"lib".to_vec()];
+    }
+    let policy = paths::Policy::new(&opts.root, opts.ignores.clone(), autoload_dirs)
         .map_err(|e| format!("cannot use root {}: {e}", opts.root.display()))?;
     let state_dir = prepare_state_dir(&policy.root)
         .map_err(|e| format!("cannot create {}/.lazy-rspec: {e}", policy.root.display()))?;

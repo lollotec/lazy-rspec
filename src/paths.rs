@@ -4,7 +4,9 @@ use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-pub const DEFAULT_IGNORES: &[&str] = &["tmp", "log", "coverage", ".lazy-rspec", ".git"];
+/// `storage` holds SQLite databases and uploaded files in a Rails app. Like
+/// any database, its contents are not a traced input.
+pub const DEFAULT_IGNORES: &[&str] = &["tmp", "log", "coverage", "storage", ".lazy-rspec", ".git"];
 
 /// Turn an absolute path into one with no `.`, `..` or repeated slashes.
 ///
@@ -59,10 +61,17 @@ pub struct Policy {
     /// symlinked `$PWD` as well as its canonical form.
     spellings: Vec<Vec<u8>>,
     ignores: Vec<Vec<u8>>,
+    /// Directories whose code is loaded on demand by constant name. See
+    /// `is_autoload_dir`.
+    autoload_dirs: Vec<Vec<u8>>,
 }
 
 impl Policy {
-    pub fn new(root: &Path, ignores: Vec<Vec<u8>>) -> std::io::Result<Policy> {
+    pub fn new(
+        root: &Path,
+        ignores: Vec<Vec<u8>>,
+        autoload_dirs: Vec<Vec<u8>>,
+    ) -> std::io::Result<Policy> {
         let canonical = std::fs::canonicalize(root)?;
         let mut spellings = vec![canonical.as_os_str().as_bytes().to_vec()];
         let mut add = |p: &Path| {
@@ -77,7 +86,7 @@ impl Policy {
         if let Some(pwd) = std::env::var_os("PWD") {
             add(Path::new(&pwd));
         }
-        Ok(Policy { root: canonical, spellings, ignores })
+        Ok(Policy { root: canonical, spellings, ignores, autoload_dirs })
     }
 
     /// Project-relative form of a normalised absolute path. `None` when the
@@ -97,11 +106,29 @@ impl Policy {
         None
     }
 
-    pub fn is_ignored(&self, rel: &[u8]) -> bool {
-        self.ignores.iter().any(|ign| {
-            rel == ign.as_slice()
-                || (rel.len() > ign.len() && rel.starts_with(ign) && rel[ign.len()] == b'/')
+    /// True if an absolute path, as written by the traced process, cannot
+    /// refer into the project: it has no `..` to climb with and does not
+    /// start with any spelling of the root.
+    pub fn surely_outside(&self, raw: &[u8]) -> bool {
+        if raw.windows(2).any(|w| w == b"..") {
+            return false;
+        }
+        !self.spellings.iter().any(|root| {
+            raw.starts_with(root) && (raw.len() == root.len() || raw[root.len()] == b'/' || root.as_slice() == b"/")
         })
+    }
+
+    pub fn is_ignored(&self, rel: &[u8]) -> bool {
+        self.ignores.iter().any(|dir| at_or_under(rel, dir))
+    }
+
+    /// True for a directory an autoloader scans. Zeitwerk lists these while
+    /// the app boots, to map file names to constants, so their listings
+    /// would put "a file was added under app/" into every spec's inputs.
+    /// Listings of these directories are therefore not tracked; each file a
+    /// spec actually loads is still tracked on its own.
+    pub fn is_autoload_dir(&self, rel: &[u8]) -> bool {
+        self.autoload_dirs.iter().any(|dir| at_or_under(rel, dir))
     }
 
     pub fn absolute(&self, rel: &[u8]) -> PathBuf {
@@ -111,6 +138,10 @@ impl Policy {
             self.root.join(OsStr::from_bytes(rel))
         }
     }
+}
+
+fn at_or_under(rel: &[u8], dir: &[u8]) -> bool {
+    rel == dir || (rel.len() > dir.len() && rel.starts_with(dir) && rel[dir.len()] == b'/')
 }
 
 /// `normalize` without touching the filesystem.
@@ -156,11 +187,18 @@ mod tests {
     #[test]
     fn relativizes_and_ignores() {
         let root = std::env::temp_dir();
-        let p = Policy::new(&root, vec![b"tmp".to_vec()]).unwrap();
+        let p = Policy::new(&root, vec![b"tmp".to_vec()], vec![b"app".to_vec()]).unwrap();
+        assert!(p.is_autoload_dir(b"app") && p.is_autoload_dir(b"app/models"));
+        assert!(!p.is_autoload_dir(b"application") && !p.is_autoload_dir(b"config"));
         let r = p.root.as_os_str().as_bytes().to_vec();
         assert_eq!(p.relativize(&r), Some(b".".to_vec()));
         assert_eq!(p.relativize(&[&r[..], b"/a/b"].concat()), Some(b"a/b".to_vec()));
         assert_eq!(p.relativize(&[&r[..], b"x"].concat()), None);
+        assert!(p.surely_outside(b"/usr/lib/ruby/3.3.0/set.rb"));
+        assert!(!p.surely_outside(&[&r[..], b"/a/b"].concat()));
+        assert!(!p.surely_outside(&r));
+        assert!(!p.surely_outside(b"/usr/lib/../somewhere"), "`..` needs full resolution");
+        assert!(p.surely_outside(&[&r[..], b"-sibling/a"].concat()));
         assert!(p.is_ignored(b"tmp"));
         assert!(p.is_ignored(b"tmp/cache/x"));
         assert!(!p.is_ignored(b"tmpfile"));

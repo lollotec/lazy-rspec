@@ -50,6 +50,8 @@ pub struct Stats {
     /// Times the kernel signalled the end of tracing while the command was
     /// still running.
     pub false_hangups: u64,
+    /// What poll reported the last time that happened.
+    pub false_hangup_events: i16,
 }
 
 struct Task {
@@ -157,7 +159,7 @@ impl<'a, S: Sink> Tracer<'a, S> {
     pub fn run(&mut self, mut command_exited: impl FnMut() -> bool) -> io::Result<()> {
         // Normally the listener is polled, and the kernel raises POLLHUP on
         // it once no task uses the filter any more. Some kernels have been
-        // seen to raise it while the command is still running. Believing
+        // seen to raise it, or POLLERR, while the command is still running. Believing
         // that leaves the command blocked on a supervisor that has gone, so
         // a hang-up only counts once the command itself has exited. After a
         // false one this loop is of no use, since poll would return at once
@@ -186,9 +188,9 @@ impl<'a, S: Sink> Tracer<'a, S> {
                     Err(e) if e.raw_os_error() == Some(libc::EINTR) => drop(command_exited()),
                     Err(e) => return Err(e),
                 }
-            } else if pfd.revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
-                return Err(io::Error::other("the seccomp listener became unusable"));
-            } else if pfd.revents & libc::POLLHUP != 0 {
+            } else if pfd.revents & libc::POLLNVAL != 0 {
+                return Err(io::Error::other("the seccomp listener was closed"));
+            } else if pfd.revents & (libc::POLLHUP | libc::POLLERR) != 0 {
                 // A real hang-up can arrive a moment before the command is
                 // waitable, so give it a few milliseconds.
                 let mut exited = command_exited();
@@ -203,6 +205,7 @@ impl<'a, S: Sink> Tracer<'a, S> {
                     break;
                 }
                 self.stats.false_hangups += 1;
+                self.stats.false_hangup_events = pfd.revents;
                 hangup_is_unreliable = true;
             }
         }

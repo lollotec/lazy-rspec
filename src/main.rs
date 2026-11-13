@@ -276,8 +276,9 @@ fn supervise<S: tracer::Sink>(
 
     if stats.false_hangups > 0 {
         record_event(&format!(
-            "the kernel signalled the end of tracing while the command was still running ({} time(s)); carried on",
-            stats.false_hangups
+            "the kernel signalled the end of tracing while the command was still running \
+             ({} time(s), poll events {:#x}); carried on",
+            stats.false_hangups, stats.false_hangup_events
         ));
     }
     if stats.unreadable > 0 {

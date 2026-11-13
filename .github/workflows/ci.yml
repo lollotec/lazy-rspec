@@ -189,6 +189,40 @@ jobs:
           uname -r
           if [ -s /tmp/lazy-rspec-events.log ]; then cat /tmp/lazy-rspec-events.log; else echo "none"; fi
 
+  repeat:
+    name: Repeat the Rails test
+    # For hunting intermittent failures: run by hand only.
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      LAZY_RSPEC_NO_SKIP: "1"
+      LAZY_RSPEC_EVENT_LOG: /tmp/lazy-rspec-events.log
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+      - uses: Swatinem/rust-cache@v2
+      - name: Install gems
+        run: gem install --no-document rspec rails rspec-rails sqlite3
+      - name: Build tests
+        run: cargo test --locked --no-run
+      - name: Rails test, twenty-five times
+        timeout-minutes: 20
+        run: |
+          .github/hang-report.sh 1000 &
+          for attempt in $(seq 1 25); do
+            echo "::group::attempt $attempt"
+            cargo test --locked --test rails
+            echo "::endgroup::"
+          done
+      - name: Supervisor events
+        if: always()
+        run: |
+          uname -r
+          if [ -s "$LAZY_RSPEC_EVENT_LOG" ]; then cat "$LAZY_RSPEC_EVENT_LOG"; else echo "none"; fi
+
   package:
     name: Package
     timeout-minutes: 20

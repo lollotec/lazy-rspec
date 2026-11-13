@@ -180,7 +180,14 @@ jobs:
       - name: Install gems
         run: gem install --no-document rspec
       - name: Soak
+        env:
+          LAZY_RSPEC_EVENT_LOG: /tmp/lazy-rspec-events.log
         run: cargo test --release --locked --test soundness -- --ignored --nocapture
+      - name: Supervisor events
+        if: always()
+        run: |
+          uname -r
+          if [ -s /tmp/lazy-rspec-events.log ]; then cat /tmp/lazy-rspec-events.log; else echo "none"; fi
 
   package:
     name: Package

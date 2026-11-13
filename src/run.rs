@@ -19,6 +19,7 @@ use crate::tracer::{Ctx, ScopeReport, Sink, Stats};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
+use std::time::{Duration, SystemTime};
 
 /// Bump when the meaning of a stored trace changes.
 const KEY_VERSION: &[u8] = b"lazy-rspec key 1\0";
@@ -51,6 +52,7 @@ pub struct RunSink<'s> {
     path_memo: HashMap<(Vec<u8>, Access), State>,
     set_memo: HashMap<[u8; 32], bool>,
     touched_sets: HashSet<[u8; 32]>,
+    set_ages: Option<HashMap<String, Option<SystemTime>>>,
     /// The plan request already answered, if any.
     planned_request: Option<Vec<u8>>,
     pub summary: Summary,
@@ -76,6 +78,7 @@ impl<'s> RunSink<'s> {
             path_memo: HashMap::new(),
             set_memo: HashMap::new(),
             touched_sets: HashSet::new(),
+            set_ages: None,
             planned_request: None,
             summary: Summary::default(),
         }
@@ -116,9 +119,29 @@ impl<'s> RunSink<'s> {
         self.summary.planned = true;
         self.summary.files = files.len();
 
+        // Answer what the store already can. Only for the rest is a store
+        // that mirrors a remote one asked to catch up, in one batch, and
+        // only those are then looked up again.
+        let mut hits: Vec<Option<Vec<u8>>> = Vec::with_capacity(files.len());
+        for label in &files {
+            hits.push(if cacheable && trackable(label) { self.lookup(ctx, label)? } else { None });
+        }
+        if cacheable {
+            let missed: Vec<usize> =
+                (0..files.len()).filter(|&i| hits[i].is_none() && trackable(&files[i])).collect();
+            let prefixes: Vec<String> =
+                missed.iter().map(|&i| format!("traces/{}", self.spec_key(&files[i]))).collect();
+            if !prefixes.is_empty() && self.store.prefetch(&prefixes) {
+                // A prelude set that was missing may have arrived too.
+                self.set_memo.retain(|_, matched| *matched);
+                for i in missed {
+                    hits[i] = self.lookup(ctx, &files[i])?;
+                }
+            }
+        }
+
         let mut response = Vec::new();
-        for (i, label) in files.iter().enumerate() {
-            let hit = if cacheable && trackable(label) { self.lookup(ctx, label)? } else { None };
+        for (i, hit) in hits.into_iter().enumerate() {
             match hit {
                 Some(result) => {
                     let path = self.run_dir.join(format!("cached-{i}"));
@@ -147,7 +170,8 @@ impl<'s> RunSink<'s> {
     /// current tree.
     fn lookup(&mut self, ctx: &mut Ctx, label: &[u8]) -> io::Result<Option<Vec<u8>>> {
         let prefix = format!("traces/{}", self.spec_key(label));
-        for key in self.store.list(&prefix)?.into_iter().take(MAX_TRACES_TRIED).map(|l| l.key) {
+        for item in self.store.list(&prefix)?.into_iter().take(MAX_TRACES_TRIED) {
+            let key = item.key;
             let Some(record) = self.store.get(&key)?.and_then(|b| TraceRecord::decode(&b)) else {
                 continue;
             };
@@ -155,15 +179,30 @@ impl<'s> RunSink<'s> {
                 && self.set_matches(ctx, &record.prelude)?
                 && self.entries_match(ctx, &record.entries)
             {
-                // Mark both records as in use so pruning keeps them.
-                let _ = self.store.touch(&key);
+                // Mark both records as in use so pruning and expiry keep
+                // them, at most once a day each.
+                if stale(item.used) {
+                    let _ = self.store.touch(&key);
+                }
                 if self.touched_sets.insert(record.prelude) {
-                    let _ = self.store.touch(&format!("sets/{}", hex(&record.prelude)));
+                    let set_key = format!("sets/{}", hex(&record.prelude));
+                    if stale(self.set_last_used(&set_key)) {
+                        let _ = self.store.touch(&set_key);
+                    }
                 }
                 return Ok(Some(record.result));
             }
         }
         Ok(None)
+    }
+
+    /// When a prelude set was last used, from one listing kept for the run.
+    fn set_last_used(&mut self, key: &str) -> Option<SystemTime> {
+        let store = self.store;
+        let ages = self.set_ages.get_or_insert_with(|| {
+            store.list("sets").unwrap_or_default().into_iter().map(|l| (l.key, l.used)).collect()
+        });
+        ages.get(key).copied().flatten()
     }
 
     fn set_matches(&mut self, ctx: &mut Ctx, hash: &[u8; 32]) -> io::Result<bool> {
@@ -280,6 +319,17 @@ pub fn trace_hash(prelude: &[u8; 32], entries: &[Entry]) -> [u8; 32] {
     hasher.update(prelude);
     hasher.update(&entries_hash(entries));
     *hasher.finalize().as_bytes()
+}
+
+/// A record last marked as used this long ago is marked again when it is
+/// used, which bounds the marking to once a day per record.
+const MARK_USED_AFTER: Duration = Duration::from_secs(24 * 3600);
+
+fn stale(used: Option<SystemTime>) -> bool {
+    match used {
+        Some(used) => SystemTime::now().duration_since(used).is_ok_and(|age| age >= MARK_USED_AFTER),
+        None => true,
+    }
 }
 
 /// Only spec files inside the project have their own contents traced.

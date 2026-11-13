@@ -15,7 +15,7 @@ Linux only. Requires kernel 5.19 or newer.
 | Execution model | Boot once, fork one child per spec file |
 | Languages | Rust binary for tracing, hashing and the cache; thin Ruby gem for RSpec integration |
 | Cache | Append-only, mergeable, behind a backend interface |
-| Backends in v1 | Filesystem only (interface must also fit AWS S3 and DynamoDB) |
+| Backends | Filesystem and S3 (the interface must also fit DynamoDB) |
 | In scope for v1 | Rails support, CI-shareable cache |
 | Rails boot | Harness disables bootsnap and eager loading |
 | Out of scope for v1 | Parallel workers, watch mode, S3 and DynamoDB backends, ptrace fallback |
@@ -228,12 +228,12 @@ trait Store {
 
 ### Backend mapping
 
-| Operation | Filesystem (v1) | S3 (later) | DynamoDB (later) |
+| Operation | Filesystem | S3 | DynamoDB (not built) |
 |---|---|---|---|
 | `put_if_absent` | write temp file, then `link()` so an existing key wins | `PutObject` with `If-None-Match: *` | `PutItem` with `attribute_not_exists` |
 | `get` | read file | `GetObject` | `GetItem` |
 | `list` | read directory, sort by mtime | `ListObjectsV2` with a delimiter | `Query` on partition key = spec key |
-| `touch` | set mtime | not needed | refresh TTL attribute |
+| `touch` | set mtime | `CopyObject` onto itself, which resets LastModified | refresh TTL attribute |
 | `delete` | unlink | `DeleteObject` | `DeleteItem` |
 | Expiry | `cache prune` by mtime | lifecycle rule | TTL attribute |
 
@@ -242,6 +242,58 @@ record and compressing traces keeps records small; a record that still
 exceeds the limit will need chunking in that backend.
 
 The filesystem backend lives in `.lazy-rspec/store/`.
+
+### The S3 backend
+
+`src/s3.rs` implements the store on S3 with a small blocking HTTP client and
+its own Signature Version 4 signing; no AWS SDK is linked.
+
+- Credentials, region and endpoint come from the standard `AWS_*`
+  environment variables. Profiles, SSO and instance roles are not read.
+- AWS buckets are addressed virtual-hosted style, or path style when the
+  bucket name contains a dot. A custom endpoint (`AWS_ENDPOINT_URL_S3`) is
+  addressed path style.
+- Transport errors and 409, 429 and 5xx answers are retried a few times
+  with backoff.
+- The service must support conditional writes. AWS S3 has since August
+  2024.
+
+Using S3 directly for every lookup would cost a round trip or more per spec
+file, one after another. `lazy-rspec run --remote` therefore keeps working
+against the local filesystem store and wraps it in a sync layer
+(`src/sync.rs`):
+
+1. The plan is first answered from the local store alone.
+2. For the spec files it could not answer, the remote traces are listed and
+   those missing locally are downloaded, sixteen requests at a time. Those
+   spec files are then looked up again.
+3. A prelude set missing locally is fetched when a trace first refers to
+   it.
+4. When the run ends, the records it stored are uploaded and the remote
+   records it used are touched, again in parallel.
+
+A run the local store answers in full makes no request to S3. The remote
+store is an optimisation: after the first failure it is left alone for the
+rest of the run, which carries on locally and reports the failure once.
+
+**Expiry.** A cache hit touches a record only if it was last marked as used
+more than a day ago, which bounds S3 to one `CopyObject` per record per day.
+A downloaded record keeps its remote LastModified as its local age, so the
+rule holds across machines, including CI machines that start with an empty
+local store. A lifecycle rule on the prefix then expires only records that
+went unused. If a prelude set expires while traces still refer to it, those
+traces stop matching, the specs run once, and the run uploads the set again.
+
+Measured against a local mock S3 server on a 200-spec-file project: a
+second machine with an empty local store fetched 201 records and replayed
+everything in 1.5 s; a run answered locally took 0.24 s with `--remote` and
+0.21 s without. Latency to a real region will add to the first figure.
+
+The backend is tested against an in-process stand-in, AWS's documented
+signing examples, the `moto` mock server and, in CI, MinIO, which verifies
+signatures. It has not been run against AWS S3 itself beyond confirming
+that a signed request with invalid credentials reaches S3 over TLS and is
+rejected as such.
 
 ### Sharing between machines
 

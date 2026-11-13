@@ -67,6 +67,45 @@ jobs:
       - name: Ruby specs
         run: rspec
 
+  s3:
+    name: S3 backend against MinIO
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      LAZY_RSPEC_NO_SKIP: "1"
+      # MinIO checks request signatures, which the in-process stand-in used
+      # by the other jobs does not.
+      AWS_ACCESS_KEY_ID: minioadmin
+      AWS_SECRET_ACCESS_KEY: minioadmin
+      AWS_REGION: us-east-1
+      LAZY_RSPEC_TEST_S3_ENDPOINT: http://127.0.0.1:9000
+      LAZY_RSPEC_TEST_S3_BUCKET: lazy-rspec-test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+      - uses: Swatinem/rust-cache@v2
+      - name: Install gems
+        run: gem install --no-document rspec
+      - name: Start MinIO
+        run: |
+          docker run -d --name minio -p 9000:9000 \
+            -e MINIO_ROOT_USER="$AWS_ACCESS_KEY_ID" -e MINIO_ROOT_PASSWORD="$AWS_SECRET_ACCESS_KEY" \
+            minio/minio:RELEASE.2025-09-07T16-13-09Z server /data
+          for attempt in $(seq 1 30); do
+            curl -sf http://127.0.0.1:9000/minio/health/ready && break
+            sleep 1
+          done
+          aws --endpoint-url "$LAZY_RSPEC_TEST_S3_ENDPOINT" s3 mb "s3://$LAZY_RSPEC_TEST_S3_BUCKET"
+      - name: Store contract
+        run: cargo test --locked --bin lazy-rspec "s3::"
+      - name: Sharing between checkouts
+        run: cargo test --locked --test remote
+      - name: MinIO log
+        if: failure()
+        run: docker logs minio
+
   soak:
     name: Soundness soak
     timeout-minutes: 30

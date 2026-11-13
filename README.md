@@ -10,8 +10,8 @@ Linux only (x86_64 and aarch64), kernel 5.19 or newer; Ruby 3.3 or newer. See
 ## Status
 
 All six planned milestones are implemented, and the gem is packaged with its
-binary. Not done: parallel workers, watch mode, and the S3 and DynamoDB
-store backends. The gem is not published to rubygems.org.
+binary and an S3 store backend. Not done: parallel workers, watch mode, and
+a DynamoDB store backend. The gem is not published to rubygems.org.
 
 ## Install
 
@@ -98,6 +98,47 @@ and combine them in a final step:
 
 ```bash
 lazy-rspec cache merge job-1/store job-2/store job-3/store
+```
+
+### Sharing through S3
+
+Instead of passing the store around as a CI cache, every machine can share
+one S3 location:
+
+```bash
+bundle exec lazy-rspec run --remote s3://my-bucket/lazy-rspec/my-app -- spec
+```
+
+or set `LAZY_RSPEC_REMOTE` once. A run still works against the local cache.
+For the spec files the local cache cannot answer, it downloads their traces
+from S3 before deciding what to run, and it uploads the traces it records
+when it finishes. A run the local cache answers in full makes no request to
+S3. If S3 cannot be reached, the run carries on locally and prints a
+warning.
+
+- **Credentials** come from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and
+  optionally `AWS_SESSION_TOKEN`; the region from `AWS_REGION` or
+  `AWS_DEFAULT_REGION` (default `us-east-1`). Profiles, SSO and instance
+  roles are not read, so export credentials into the environment, as
+  `aws-actions/configure-aws-credentials` does in GitHub Actions.
+- **Permissions** needed on the bucket: `s3:ListBucket`, and `s3:GetObject`
+  and `s3:PutObject` under the prefix.
+- **Expiry**: add a lifecycle rule that expires objects under the prefix
+  after, say, 30 days. A record that is used gets its age reset, at most
+  once a day, so the rule removes only what has gone unused.
+- **Other services**: set `AWS_ENDPOINT_URL_S3` for an S3-compatible
+  service. It must support conditional writes (`If-None-Match: *` on
+  `PutObject`).
+- `HTTPS_PROXY`, `NO_PROXY` and `AWS_CA_BUNDLE` are honoured.
+
+To copy whole stores in either direction:
+
+```bash
+lazy-rspec cache push s3://my-bucket/lazy-rspec/my-app
+```
+
+```bash
+lazy-rspec cache merge s3://my-bucket/lazy-rspec/my-app
 ```
 
 Other maintenance commands:

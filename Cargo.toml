@@ -9,7 +9,14 @@ license = "MIT"
 blake3 = "1"
 libc = "0.2"
 zstd = "0.13"
+# The S3 store backend.
+aws-config = { version = "1", features = ["behavior-version-latest"] }
+aws-sdk-s3 = { version = "1", features = ["behavior-version-latest"] }
+aws-smithy-http-client = { version = "1", features = ["rustls-aws-lc"] }
+tokio = { version = "1", features = ["rt-multi-thread"] }
 
 [profile.release]
 opt-level = 3
 lto = "thin"
+# The AWS SDK brings a lot of symbols; without this the binary is 26 MB.
+strip = true

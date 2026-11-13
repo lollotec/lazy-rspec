@@ -32,6 +32,20 @@ pub trait Store {
     fn touch(&self, key: &str) -> io::Result<()>;
 
     fn delete(&self, key: &str) -> io::Result<()>;
+
+    /// Store a record copied from another store, keeping the time it was
+    /// last used there where the backend can. Otherwise as `put_if_absent`.
+    fn put_copy(&self, key: &str, bytes: &[u8], _used: Option<SystemTime>) -> io::Result<bool> {
+        self.put_if_absent(key, bytes)
+    }
+
+    /// Called with prefixes whose records did not answer a lookup, so a
+    /// store that mirrors a remote one can bring them up to date in one
+    /// batch. Returns whether anything new arrived. Stores that are their
+    /// own source of truth have nothing to do.
+    fn prefetch(&self, _prefixes: &[String]) -> bool {
+        false
+    }
 }
 
 pub struct Listed {
@@ -54,6 +68,10 @@ impl FsStore {
 
 impl Store for FsStore {
     fn put_if_absent(&self, key: &str, bytes: &[u8]) -> io::Result<bool> {
+        self.put_copy(key, bytes, None)
+    }
+
+    fn put_copy(&self, key: &str, bytes: &[u8], used: Option<SystemTime>) -> io::Result<bool> {
         let dest = self.dir.join(key);
         if dest.exists() {
             return Ok(false);
@@ -67,6 +85,10 @@ impl Store for FsStore {
         let tmp = tmp_dir.join(format!("{}-{n}", std::process::id()));
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(bytes)?;
+        if let Some(used) = used {
+            // Set before the record becomes visible under its key.
+            let _ = f.set_modified(used);
+        }
         drop(f);
         // link() fails if the destination exists, so a complete record
         // appears atomically and an existing one is never replaced.
@@ -162,6 +184,10 @@ mod tests {
         assert_eq!(store.list("traces/k").unwrap().len(), 1);
         store.delete("traces/k/a").unwrap();
         assert!(!dir.join("traces/k").exists(), "an emptied directory is removed");
+
+        // A copied record keeps the time it was last used elsewhere.
+        assert!(store.put_copy("traces/k/copied", b"c", Some(old)).unwrap());
+        assert_eq!(store.list("traces/k").unwrap()[0].used, Some(old));
         assert!(std::fs::read_dir(dir.join("tmp")).unwrap().next().is_none(), "no temp files left");
         std::fs::remove_dir_all(&dir).unwrap();
     }

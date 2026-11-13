@@ -41,6 +41,8 @@ jobs:
     env:
       # A test whose tools are missing fails instead of skipping.
       LAZY_RSPEC_NO_SKIP: "1"
+      # Rare conditions the supervisor handled but that are worth seeing.
+      LAZY_RSPEC_EVENT_LOG: /tmp/lazy-rspec-events.log
     steps:
       - uses: actions/checkout@v4
       - uses: ruby/setup-ruby@v1
@@ -59,13 +61,108 @@ jobs:
           rails --version
       - name: Build
         run: cargo build --release --locked
+      - name: Build tests
+        # Compiling the AWS SDK takes minutes; keep it out of the timed step.
+        run: cargo test --locked --no-run
       - name: Rust tests
         # Takes about a minute. A hang here means a traced process or the
         # supervisor is stuck, so fail fast and keep the log.
         timeout-minutes: 8
-        run: cargo test --locked
+        run: |
+          # If the tests are still going after five minutes, report where
+          # every process is stuck before the step times out.
+          .github/hang-report.sh 300 &
+          cargo test --locked
       - name: Ruby specs
         run: rspec
+      - name: Supervisor events
+        if: always()
+        run: |
+          uname -r
+          if [ -s "$LAZY_RSPEC_EVENT_LOG" ]; then cat "$LAZY_RSPEC_EVENT_LOG"; else echo "none"; fi
+
+  s3-moto:
+    name: S3 backend against moto
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      LAZY_RSPEC_NO_SKIP: "1"
+      # moto is an independent implementation of the S3 API. It does not
+      # check request signatures; see the next job for that.
+      AWS_ACCESS_KEY_ID: testing
+      AWS_SECRET_ACCESS_KEY: testing
+      AWS_REGION: us-east-1
+      LAZY_RSPEC_TEST_S3_ENDPOINT: http://127.0.0.1:5000
+      LAZY_RSPEC_TEST_S3_BUCKET: lazy-rspec-test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+      - uses: Swatinem/rust-cache@v2
+      - name: Install gems
+        run: gem install --no-document rspec
+      - name: Start moto
+        run: |
+          pipx install "moto[server,s3]"
+          moto_server -H 127.0.0.1 -p 5000 > moto.log 2>&1 &
+          for attempt in $(seq 1 30); do
+            curl -sf -o /dev/null http://127.0.0.1:5000/moto-api/ && break
+            sleep 1
+          done
+          aws --endpoint-url "$LAZY_RSPEC_TEST_S3_ENDPOINT" s3 mb "s3://$LAZY_RSPEC_TEST_S3_BUCKET"
+      - name: Store contract
+        run: cargo test --locked --bin lazy-rspec "s3::"
+      - name: Sharing between checkouts
+        run: cargo test --locked --test remote
+      - name: Server log
+        if: failure()
+        run: tail -50 moto.log
+
+  s3-signed:
+    name: S3 backend against a signature-checking server
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    # Versity Gateway rejects requests whose Signature Version 4 is wrong,
+    # which moto does not.
+    env:
+      LAZY_RSPEC_NO_SKIP: "1"
+      AWS_ACCESS_KEY_ID: lazyrspecaccess
+      AWS_SECRET_ACCESS_KEY: lazyrspecsecret
+      AWS_REGION: us-east-1
+      LAZY_RSPEC_TEST_S3_ENDPOINT: http://127.0.0.1:7070
+      LAZY_RSPEC_TEST_S3_BUCKET: lazy-rspec-test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+      - uses: Swatinem/rust-cache@v2
+      - name: Install gems
+        run: gem install --no-document rspec
+      - name: Start Versity Gateway
+        run: |
+          docker run -d --name gateway -p 7070:7070 \
+            -e ROOT_ACCESS_KEY="$AWS_ACCESS_KEY_ID" -e ROOT_SECRET_KEY="$AWS_SECRET_ACCESS_KEY" \
+            versity/versitygw:latest posix /tmp
+          for attempt in $(seq 1 30); do
+            aws --endpoint-url "$LAZY_RSPEC_TEST_S3_ENDPOINT" s3 mb "s3://$LAZY_RSPEC_TEST_S3_BUCKET" && break
+            sleep 1
+          done
+          aws --endpoint-url "$LAZY_RSPEC_TEST_S3_ENDPOINT" s3 ls
+      - name: A wrongly signed request is rejected
+        run: |
+          if AWS_SECRET_ACCESS_KEY=wrong aws --endpoint-url "$LAZY_RSPEC_TEST_S3_ENDPOINT" s3 ls; then
+            echo "the server accepted a bad signature, so this job proves nothing"
+            exit 1
+          fi
+      - name: Store contract
+        run: cargo test --locked --bin lazy-rspec "s3::"
+      - name: Sharing between checkouts
+        run: cargo test --locked --test remote
+      - name: Server log
+        if: failure()
+        run: docker logs gateway
 
   soak:
     name: Soundness soak
@@ -83,7 +180,48 @@ jobs:
       - name: Install gems
         run: gem install --no-document rspec
       - name: Soak
+        env:
+          LAZY_RSPEC_EVENT_LOG: /tmp/lazy-rspec-events.log
         run: cargo test --release --locked --test soundness -- --ignored --nocapture
+      - name: Supervisor events
+        if: always()
+        run: |
+          uname -r
+          if [ -s /tmp/lazy-rspec-events.log ]; then cat /tmp/lazy-rspec-events.log; else echo "none"; fi
+
+  repeat:
+    name: Repeat the Rails test
+    # For hunting intermittent failures: run by hand only.
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      LAZY_RSPEC_NO_SKIP: "1"
+      LAZY_RSPEC_EVENT_LOG: /tmp/lazy-rspec-events.log
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+      - uses: Swatinem/rust-cache@v2
+      - name: Install gems
+        run: gem install --no-document rspec rails rspec-rails sqlite3
+      - name: Build tests
+        run: cargo test --locked --no-run
+      - name: Rails test, twenty-five times
+        timeout-minutes: 20
+        run: |
+          .github/hang-report.sh 1000 &
+          for attempt in $(seq 1 25); do
+            echo "::group::attempt $attempt"
+            cargo test --locked --test rails
+            echo "::endgroup::"
+          done
+      - name: Supervisor events
+        if: always()
+        run: |
+          uname -r
+          if [ -s "$LAZY_RSPEC_EVENT_LOG" ]; then cat "$LAZY_RSPEC_EVENT_LOG"; else echo "none"; fi
 
   package:
     name: Package

@@ -391,6 +391,7 @@ fn cached_run(dir: &Path) -> (String, usize) {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "cached run failed\n{stdout}\n{stderr}");
+    assert!(!stderr.contains("warning"), "the supervisor reported a problem:\n{stderr}");
     let summary = stderr.lines().find(|l| l.contains("spec file")).expect("summary line");
     assert!(!summary.contains("not cached"), "{summary}");
     let head = &summary[..summary.find(" run").unwrap()];

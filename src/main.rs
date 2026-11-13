@@ -4,10 +4,14 @@ mod paths;
 mod record;
 mod report;
 mod run;
+mod s3;
 mod seccomp;
 mod statcache;
 mod state;
 mod store;
+mod sync;
+#[cfg(test)]
+mod testing;
 mod tracer;
 
 use std::cell::Cell;
@@ -21,7 +25,8 @@ use std::sync::atomic::{AtomicI32, Ordering};
 const USAGE: &str = "\
 Usage: lazy-rspec run [options] [-- RSPEC_ARGS...]
        lazy-rspec trace [options] -- COMMAND [ARGS...]
-       lazy-rspec cache merge [--root DIR] STORE_DIR...
+       lazy-rspec cache merge [--root DIR] STORE...
+       lazy-rspec cache push [--root DIR] S3_URL
        lazy-rspec cache prune [--root DIR] [--keep-days N]
        lazy-rspec cache stats [--root DIR]
 
@@ -30,7 +35,9 @@ run    Run the project's specs, skipping every spec file whose recorded
 trace  Run COMMAND and write the state hash of every project file it
        consulted to a report.
 cache  Maintain the result cache in ROOT/.lazy-rspec/store. `merge` copies in
-       the records of other stores, for example from parallel CI jobs.
+       the records of other stores: directories, for example from parallel
+       CI jobs, or s3://bucket/prefix URLs. `push` copies every local record
+       to an S3 store.
        `prune` removes traces unused for N days (default 30). `run` prunes
        with the default once a day.
 
@@ -55,6 +62,11 @@ Options for run:
                         always included)
   --global-env NAME     Environment variable whose value is an input to
                         every spec; repeatable
+  --remote S3_URL       Share results through s3://bucket/prefix: fetch the
+                        traces for the selected spec files before deciding
+                        what to run, and upload new ones afterwards.
+                        (Default: $LAZY_RSPEC_REMOTE.) Credentials, region
+                        and endpoint come from the usual AWS_* variables
 
 Options for trace:
   --out FILE            Trace report (default: ROOT/.lazy-rspec/last-trace)
@@ -76,6 +88,7 @@ struct Options {
     default_autoload_dirs: bool,
     stats: bool,
     runner: Option<String>,
+    remote: Option<String>,
     global_files: Vec<String>,
     global_envs: Vec<String>,
     args: Vec<OsString>,
@@ -102,6 +115,7 @@ fn parse_args() -> Result<Options, String> {
         default_autoload_dirs: true,
         stats: false,
         runner: None,
+        remote: std::env::var("LAZY_RSPEC_REMOTE").ok().filter(|v| !v.is_empty()),
         global_files: vec!["Gemfile.lock".into()],
         global_envs: Vec::new(),
         args: Vec::new(),
@@ -132,6 +146,10 @@ fn parse_args() -> Result<Options, String> {
             Some("--runner") => {
                 run_only("--runner")?;
                 o.runner = Some(text("--runner")?);
+            }
+            Some("--remote") => {
+                run_only("--remote")?;
+                o.remote = Some(text("--remote")?);
             }
             Some("--global-file") => {
                 run_only("--global-file")?;
@@ -233,13 +251,36 @@ fn supervise<S: tracer::Sink>(
     };
 
     let mut tracer = tracer::Tracer::new(child.listener.as_raw_fd(), policy, cache, sink);
-    let traced = tracer.run(|| reap(false));
-    let tracer::Tracer { sink, stats, .. } = tracer;
+    let traced = tracer.run(|| {
+        reap(false);
+        status.get().is_some()
+    });
+    let tracer::Tracer { sink, stats, sink_error, .. } = tracer;
+    if traced.is_err() {
+        // The supervisor has stopped answering, and every traced process is
+        // blocked on it or soon will be. Waiting for the command to finish
+        // would wait for ever, so end it.
+        // SAFETY: signalling our own child.
+        unsafe { libc::kill(child.pid, libc::SIGKILL) };
+    }
+    // Closing the listener makes any syscall still waiting on it fail
+    // instead of block.
+    drop(child.listener);
     while status.get().is_none() {
         reap(true);
     }
     traced.map_err(|e| format!("tracing failed: {e}"))?;
+    if let Some(e) = sink_error {
+        eprintln!("lazy-rspec: warning: recording this run failed part-way: {e}");
+    }
 
+    if stats.false_hangups > 0 {
+        record_event(&format!(
+            "the kernel signalled the end of tracing while the command was still running \
+             ({} time(s), poll events {:#x}); carried on",
+            stats.false_hangups, stats.false_hangup_events
+        ));
+    }
     if stats.unreadable > 0 {
         eprintln!(
             "lazy-rspec: warning: {} file accesses could not be resolved; the trace is incomplete",
@@ -249,6 +290,18 @@ fn supervise<S: tracer::Sink>(
     let st = status.get().unwrap_or(0);
     let code = if libc::WIFSIGNALED(st) { 128 + libc::WTERMSIG(st) } else { libc::WEXITSTATUS(st) };
     Ok((code, stats, sink))
+}
+
+/// Append a line to the file named by `LAZY_RSPEC_EVENT_LOG`, if set. For
+/// rare conditions that were handled but are worth knowing about, such as
+/// when hunting a problem that only shows up in CI.
+fn record_event(message: &str) {
+    use std::io::Write;
+    let Some(path) = std::env::var_os("LAZY_RSPEC_EVENT_LOG").filter(|p| !p.is_empty()) else { return };
+    if let Ok(mut file) = std::fs::File::options().create(true).append(true).open(path) {
+        let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+        let _ = writeln!(file, "pid {} kernel {}: {message}", std::process::id(), kernel.trim());
+    }
 }
 
 fn print_stats(stats: &tracer::Stats, cache: &statcache::StatCache, started: std::time::Instant) {
@@ -355,7 +408,7 @@ fn cache_command(args: &[String]) -> Result<i32, String> {
     let (action, mut rest) = args.split_first().ok_or_else(usage)?;
     let mut root = PathBuf::from(".");
     let mut keep_days = DEFAULT_KEEP_DAYS;
-    let mut sources = Vec::new();
+    let mut sources: Vec<String> = Vec::new();
     while let Some((arg, tail)) = rest.split_first() {
         rest = tail;
         let mut value = |name: &str| {
@@ -368,7 +421,9 @@ fn cache_command(args: &[String]) -> Result<i32, String> {
             "--keep-days" if action == "prune" => {
                 keep_days = value("--keep-days")?.parse().map_err(|_| "--keep-days needs a number")?;
             }
-            a if action == "merge" && !a.starts_with("--") => sources.push(PathBuf::from(a)),
+            a if (action == "merge" || action == "push") && !a.starts_with("--") => {
+                sources.push(a.to_string())
+            }
             _ => return Err(usage()),
         }
     }
@@ -378,18 +433,25 @@ fn cache_command(args: &[String]) -> Result<i32, String> {
     match action.as_str() {
         "merge" if !sources.is_empty() => {
             for source in &sources {
-                if !source.is_dir() {
-                    return Err(format!("{} is not a directory", source.display()));
-                }
-                let r = maintain::merge(&store, &store::FsStore::new(source)).map_err(failed)?;
+                let r = if s3::is_s3_url(source) {
+                    maintain::merge(&store, &s3::S3Store::open(source)?).map_err(failed)?
+                } else if Path::new(source).is_dir() {
+                    maintain::merge(&store, &store::FsStore::new(Path::new(source))).map_err(failed)?
+                } else {
+                    return Err(format!("{source} is neither a directory nor an s3:// URL"));
+                };
                 println!(
-                    "{}: {} added, {} already present, {} rejected",
-                    source.display(),
-                    r.added,
-                    r.already_present,
-                    r.rejected
+                    "{source}: {} added, {} already present, {} rejected",
+                    r.added, r.already_present, r.rejected
                 );
             }
+        }
+        "push" if sources.len() == 1 && s3::is_s3_url(&sources[0]) => {
+            let r = maintain::merge(&s3::S3Store::open(&sources[0])?, &store).map_err(failed)?;
+            println!(
+                "{}: {} added, {} already present, {} rejected",
+                sources[0], r.added, r.already_present, r.rejected
+            );
         }
         "prune" => {
             let now = std::time::SystemTime::now();
@@ -419,6 +481,13 @@ fn prune_daily(state_dir: &Path, store: &dyn store::Store) {
     }
     if due || last.is_none() {
         let _ = std::fs::write(&marker, "");
+    }
+}
+
+fn print_sync_report(url: &str, r: &sync::SyncReport) {
+    eprintln!("lazy-rspec: {url}: {} fetched, {} uploaded, {} refreshed", r.fetched, r.pushed, r.refreshed);
+    if let Some(error) = &r.error {
+        eprintln!("lazy-rspec: warning: the remote cache was not fully used: {error}");
     }
 }
 
@@ -466,13 +535,32 @@ fn run() -> Result<i32, String> {
             std::env::set_var("DISABLE_BOOTSNAP", "1");
 
             let store = store::FsStore::new(&state_dir.join("store"));
-            let sink = run::RunSink::new(&store, run_dir.clone(), global_inputs(&opts, &policy.root));
+            // Built before the command is forked, while this process is
+            // still single-threaded.
+            let remote = match &opts.remote {
+                Some(url) => {
+                    Some(s3::S3Store::open(url).map_err(|e| format!("cannot use --remote {url}: {e}"))?)
+                }
+                None => None,
+            };
+            let synced = remote.as_ref().map(|remote| sync::Synced::new(&store, remote));
+            let active: &dyn store::Store = match &synced {
+                Some(synced) => synced,
+                None => &store,
+            };
+            let sink = run::RunSink::new(active, run_dir.clone(), global_inputs(&opts, &policy.root));
             let mut command = runner_command(&opts, &policy.root);
             command.extend(opts.args.iter().cloned());
             let outcome = supervise(&command, &policy, &mut cache, sink);
             let _ = std::fs::remove_dir_all(&run_dir);
+            // Upload even if tracing failed part-way: what was stored is good.
+            let summary = outcome.as_ref().ok().map(|(_, _, sink)| sink.summary.planned);
+            let synced_report = synced.as_ref().map(|synced| synced.finish());
             let (code, stats, sink) = outcome?;
             print_summary(&sink.summary);
+            if let (Some(report), Some(true)) = (&synced_report, summary) {
+                print_sync_report(opts.remote.as_deref().unwrap_or(""), report);
+            }
             prune_daily(&state_dir, &store);
             (code, stats)
         }

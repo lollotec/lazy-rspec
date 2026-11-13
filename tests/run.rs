@@ -92,6 +92,7 @@ fn run(dir: &Path, rspec_args: &[&str]) -> Outcome {
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(!stderr.contains("lazy-rspec: warning"), "the supervisor reported a problem:\n{stderr}");
     let summary = stderr
         .lines()
         .find(|l| l.starts_with("lazy-rspec: ") && l.contains("spec file"))

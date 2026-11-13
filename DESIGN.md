@@ -15,7 +15,7 @@ Linux only. Requires kernel 5.19 or newer.
 | Execution model | Boot once, fork one child per spec file |
 | Languages | Rust binary for tracing, hashing and the cache; thin Ruby gem for RSpec integration |
 | Cache | Append-only, mergeable, behind a backend interface |
-| Backends in v1 | Filesystem only (interface must also fit AWS S3 and DynamoDB) |
+| Backends | Filesystem and S3 (the interface must also fit DynamoDB) |
 | In scope for v1 | Rails support, CI-shareable cache |
 | Rails boot | Harness disables bootsnap and eager loading |
 | Out of scope for v1 | Parallel workers, watch mode, S3 and DynamoDB backends, ptrace fallback |
@@ -66,7 +66,25 @@ during research made 3,150 file syscalls, 776 of which returned `ENOENT`.
 - Installing the filter sets `no_new_privs`, so setuid programs such as
   `sudo` do not gain privileges under the harness.
 - The supervisor keeps serving until every traced process has exited,
-  including background processes the command leaves behind.
+  including background processes the command leaves behind. The kernel
+  signals that with a hang-up on the listener.
+- A hang-up only counts once the command itself has exited. On GitHub's
+  hosted runners (kernel 7.0.0-1017-azure) `poll` on the listener was
+  observed to report `POLLERR` while the command was still running, about
+  once in 300 traced runs. It has not been seen on kernel 6.18, and why the
+  kernel does it is not known. Taking it for the end of tracing left the
+  command blocked for good, which was the cause of intermittent hangs in CI.
+  After such an event, or a hang-up that arrives early, the supervisor
+  switches to a loop built on edge-triggered epoll, because `poll` would
+  from then on return at once every time, and ends when the command has
+  exited and the listener has been quiet for 200 ms.
+  `LAZY_RSPEC_DISTRUST_HANGUP=1` starts in that loop, and
+  `LAZY_RSPEC_EVENT_LOG=FILE` records each such event with what `poll`
+  reported.
+- An error while recording (the cache failing to store or plan) does not
+  stop tracing; it is reported as a warning at the end. If tracing itself
+  fails, the command is killed and the error reported, so nothing is left
+  blocked on a supervisor that has stopped answering.
 
 ### Scopes
 
@@ -228,12 +246,12 @@ trait Store {
 
 ### Backend mapping
 
-| Operation | Filesystem (v1) | S3 (later) | DynamoDB (later) |
+| Operation | Filesystem | S3 | DynamoDB (not built) |
 |---|---|---|---|
 | `put_if_absent` | write temp file, then `link()` so an existing key wins | `PutObject` with `If-None-Match: *` | `PutItem` with `attribute_not_exists` |
 | `get` | read file | `GetObject` | `GetItem` |
 | `list` | read directory, sort by mtime | `ListObjectsV2` with a delimiter | `Query` on partition key = spec key |
-| `touch` | set mtime | not needed | refresh TTL attribute |
+| `touch` | set mtime | `CopyObject` onto itself, which resets LastModified | refresh TTL attribute |
 | `delete` | unlink | `DeleteObject` | `DeleteItem` |
 | Expiry | `cache prune` by mtime | lifecycle rule | TTL attribute |
 
@@ -242,6 +260,73 @@ record and compressing traces keeps records small; a record that still
 exceeds the limit will need chunking in that backend.
 
 The filesystem backend lives in `.lazy-rspec/store/`.
+
+### The S3 backend
+
+`src/s3.rs` implements the store on S3 with the AWS SDK for Rust.
+
+- Credentials come from the SDK's default chain: environment variables,
+  shared config and credentials files, SSO, web identity, and container and
+  instance roles. The region comes from the environment or the profile and
+  defaults to `us-east-1`; instance metadata is not asked for it, which off
+  EC2 would only add seconds of waiting.
+- The store interface is synchronous, so the store owns a two-thread Tokio
+  runtime and blocks on each call. The runtime and client are created on
+  first use, not at construction, because the supervisor forks the traced
+  command while it is still single-threaded. The runtime's threads block
+  all signals, so the supervisor's interval timer keeps reaching its main
+  thread.
+- The SDK's HTTP client is configured explicitly for two things it does not
+  do by default: trusting `AWS_CA_BUNDLE`, and using the proxy named by
+  `HTTPS_PROXY` and `NO_PROXY`.
+- A custom endpoint (`AWS_ENDPOINT_URL_S3` or `AWS_ENDPOINT_URL`) is
+  addressed path style, with the SDK's optional integrity checksums turned
+  off, since not every S3-compatible service accepts them. AWS buckets are
+  addressed virtual-hosted style, or path style when the name has a dot.
+- The SDK retries transport errors, throttling and 5xx answers. A 409 from
+  a conflicting conditional write is retried here.
+- The service must support conditional writes. AWS S3 has since August
+  2024.
+- The SDK makes the release binary about 19 MB stripped and a release build
+  about two and a half minutes, against roughly 2 MB and well under a
+  minute without it.
+
+Using S3 directly for every lookup would cost a round trip or more per spec
+file, one after another. `lazy-rspec run --remote` therefore keeps working
+against the local filesystem store and wraps it in a sync layer
+(`src/sync.rs`):
+
+1. The plan is first answered from the local store alone.
+2. For the spec files it could not answer, the remote traces are listed and
+   those missing locally are downloaded, sixteen requests at a time. Those
+   spec files are then looked up again.
+3. A prelude set missing locally is fetched when a trace first refers to
+   it.
+4. When the run ends, the records it stored are uploaded and the remote
+   records it used are touched, again in parallel.
+
+A run the local store answers in full makes no request to S3. The remote
+store is an optimisation: after the first failure it is left alone for the
+rest of the run, which carries on locally and reports the failure once.
+
+**Expiry.** A cache hit touches a record only if it was last marked as used
+more than a day ago, which bounds S3 to one `CopyObject` per record per day.
+A downloaded record keeps its remote LastModified as its local age, so the
+rule holds across machines, including CI machines that start with an empty
+local store. A lifecycle rule on the prefix then expires only records that
+went unused. If a prelude set expires while traces still refer to it, those
+traces stop matching, the specs run once, and the run uploads the set again.
+
+Measured against a local mock S3 server on a 200-spec-file project: a
+second machine with an empty local store fetched 201 records and replayed
+everything in 1.5 s; a run answered locally took 0.24 s with `--remote` and
+0.21 s without. Latency to a real region will add to the first figure.
+
+The backend is tested against an in-process stand-in and, in CI, two
+independent servers: `moto`, and Versity
+Gateway, which rejects wrongly signed requests. It has not been run against
+AWS S3 itself beyond confirming that a signed request with invalid
+credentials reaches S3 over TLS and is rejected as such.
 
 ### Sharing between machines
 
@@ -476,9 +561,9 @@ gem, then `target/release/lazy-rspec` for a source checkout.
   - Ruby 3.3 and newer do not signal themselves in normal operation, so a
     suite is exposed only when something sends the test process a signal it
     traps: a signal-based sampling profiler, or `trap` handlers under load.
-  - Ruby 3.2 and older schedule threads with timer signals. The first CI
-    run on Ruby 3.2 hung in the Rails test, most likely from this, though
-    that cause was inferred and not confirmed. The gem requires Ruby 3.3.
+  - Ruby 3.2 and older are more exposed: under a stream of signals Ruby 3.2
+    raised `Errno::EINTR` from `File.read` where Ruby 3.3 retried the open.
+    The gem requires Ruby 3.3.
   - A handler installed with `SA_RESTART` is safe: the kernel restarts the
     syscall and the supervisor is notified again. Every notification,
     markers included, is handled idempotently for that reason.

@@ -24,9 +24,9 @@ end
 ```
 
 Installing from source compiles the supervisor, a Rust binary, so it needs a
-[Rust toolchain](https://rustup.rs) and takes about 20 seconds. To avoid
-that on other machines, build a precompiled gem once (see Packaging below)
-and install that.
+[Rust toolchain](https://rustup.rs) and a C compiler, and takes a few
+minutes, most of it the AWS SDK. To avoid that on other machines, build a
+precompiled gem once (see Packaging below) and install that.
 
 ## Usage
 
@@ -116,19 +116,20 @@ when it finishes. A run the local cache answers in full makes no request to
 S3. If S3 cannot be reached, the run carries on locally and prints a
 warning.
 
-- **Credentials** come from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and
-  optionally `AWS_SESSION_TOKEN`; the region from `AWS_REGION` or
-  `AWS_DEFAULT_REGION` (default `us-east-1`). Profiles, SSO and instance
-  roles are not read, so export credentials into the environment, as
-  `aws-actions/configure-aws-credentials` does in GitHub Actions.
+- **Credentials** are found the way the AWS CLI finds them, through the AWS
+  SDK's default chain: environment variables, `~/.aws` profiles
+  (`AWS_PROFILE`), SSO, web identity, and container and instance roles. If
+  none are found the run carries on locally with a warning.
+- **Region** comes from `AWS_REGION`, `AWS_DEFAULT_REGION` or the profile,
+  and defaults to `us-east-1`.
 - **Permissions** needed on the bucket: `s3:ListBucket`, and `s3:GetObject`
   and `s3:PutObject` under the prefix.
 - **Expiry**: add a lifecycle rule that expires objects under the prefix
   after, say, 30 days. A record that is used gets its age reset, at most
   once a day, so the rule removes only what has gone unused.
-- **Other services**: set `AWS_ENDPOINT_URL_S3` for an S3-compatible
-  service. It must support conditional writes (`If-None-Match: *` on
-  `PutObject`).
+- **Other services**: set `AWS_ENDPOINT_URL_S3` (or `AWS_ENDPOINT_URL`) for
+  an S3-compatible service. It must support conditional writes
+  (`If-None-Match: *` on `PutObject`).
 - `HTTPS_PROXY`, `NO_PROXY` and `AWS_CA_BUNDLE` are honoured.
 
 To copy whole stores in either direction:

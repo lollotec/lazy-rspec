@@ -59,6 +59,9 @@ jobs:
           rails --version
       - name: Build
         run: cargo build --release --locked
+      - name: Build tests
+        # Compiling the AWS SDK takes minutes; keep it out of the timed step.
+        run: cargo test --locked --no-run
       - name: Rust tests
         # Takes about a minute. A hang here means a traced process or the
         # supervisor is stuck, so fail fast and keep the log.

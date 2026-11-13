@@ -245,18 +245,33 @@ The filesystem backend lives in `.lazy-rspec/store/`.
 
 ### The S3 backend
 
-`src/s3.rs` implements the store on S3 with a small blocking HTTP client and
-its own Signature Version 4 signing; no AWS SDK is linked.
+`src/s3.rs` implements the store on S3 with the AWS SDK for Rust.
 
-- Credentials, region and endpoint come from the standard `AWS_*`
-  environment variables. Profiles, SSO and instance roles are not read.
-- AWS buckets are addressed virtual-hosted style, or path style when the
-  bucket name contains a dot. A custom endpoint (`AWS_ENDPOINT_URL_S3`) is
-  addressed path style.
-- Transport errors and 409, 429 and 5xx answers are retried a few times
-  with backoff.
+- Credentials come from the SDK's default chain: environment variables,
+  shared config and credentials files, SSO, web identity, and container and
+  instance roles. The region comes from the environment or the profile and
+  defaults to `us-east-1`; instance metadata is not asked for it, which off
+  EC2 would only add seconds of waiting.
+- The store interface is synchronous, so the store owns a two-thread Tokio
+  runtime and blocks on each call. The runtime and client are created on
+  first use, not at construction, because the supervisor forks the traced
+  command while it is still single-threaded. The runtime's threads block
+  all signals, so the supervisor's interval timer keeps reaching its main
+  thread.
+- The SDK's HTTP client is configured explicitly for two things it does not
+  do by default: trusting `AWS_CA_BUNDLE`, and using the proxy named by
+  `HTTPS_PROXY` and `NO_PROXY`.
+- A custom endpoint (`AWS_ENDPOINT_URL_S3` or `AWS_ENDPOINT_URL`) is
+  addressed path style, with the SDK's optional integrity checksums turned
+  off, since not every S3-compatible service accepts them. AWS buckets are
+  addressed virtual-hosted style, or path style when the name has a dot.
+- The SDK retries transport errors, throttling and 5xx answers. A 409 from
+  a conflicting conditional write is retried here.
 - The service must support conditional writes. AWS S3 has since August
   2024.
+- The SDK makes the release binary about 19 MB stripped and a release build
+  about two and a half minutes, against roughly 2 MB and well under a
+  minute without it.
 
 Using S3 directly for every lookup would cost a round trip or more per spec
 file, one after another. `lazy-rspec run --remote` therefore keeps working
@@ -289,8 +304,8 @@ second machine with an empty local store fetched 201 records and replayed
 everything in 1.5 s; a run answered locally took 0.24 s with `--remote` and
 0.21 s without. Latency to a real region will add to the first figure.
 
-The backend is tested against an in-process stand-in, AWS's documented
-signing examples and, in CI, two independent servers: `moto`, and Versity
+The backend is tested against an in-process stand-in and, in CI, two
+independent servers: `moto`, and Versity
 Gateway, which rejects wrongly signed requests. It has not been run against
 AWS S3 itself beyond confirming that a signed request with invalid
 credentials reaches S3 over TLS and is rejected as such.

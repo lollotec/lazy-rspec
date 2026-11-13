@@ -316,19 +316,28 @@ fn an_unreachable_remote_store_does_not_stop_the_run() {
 }
 
 #[test]
-fn missing_credentials_are_reported_before_anything_runs() {
+fn missing_credentials_cost_a_warning_not_the_run() {
+    if !have_rspec() {
+        return;
+    }
     let remote = Remote::new("nocreds");
     let dir = checkout("nocreds");
-    let out = remote
-        .command(&dir)
-        .env_remove("AWS_ACCESS_KEY_ID")
-        .args(["run", "--runner", &runner(), "--remote", &remote.url()])
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(125), "{stderr}");
-    assert!(stderr.contains("AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY must be set"), "{stderr}");
-    assert!(String::from_utf8_lossy(&out.stdout).is_empty(), "no spec was run");
+    let mut cmd = remote.command(&dir);
+    cmd.env_remove("AWS_ACCESS_KEY_ID")
+        .env_remove("AWS_SECRET_ACCESS_KEY")
+        // Leave nothing else in the SDK's chain that could supply some.
+        .env("AWS_EC2_METADATA_DISABLED", "true")
+        .env("AWS_SHARED_CREDENTIALS_FILE", dir.join("no-credentials-file"))
+        .env("AWS_CONFIG_FILE", dir.join("no-config-file"))
+        .env_remove("AWS_PROFILE")
+        .env_remove("AWS_WEB_IDENTITY_TOKEN_FILE")
+        .env_remove("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI")
+        .env_remove("AWS_CONTAINER_CREDENTIALS_FULL_URI")
+        .args(["run", "--runner", &runner(), "--remote", &remote.url()]);
+    let r = finish(cmd, &[]);
+    assert_eq!((r.code, r.cached, r.ran), (0, 0, 2), "{}", r.stderr);
+    assert!(r.stderr.contains("the remote cache was not fully used"), "{}", r.stderr);
+    assert!(r.stderr.to_lowercase().contains("credentials"), "the warning says why: {}", r.stderr);
 }
 
 #[test]

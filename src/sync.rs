@@ -216,7 +216,7 @@ fn parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R>
 
 /// Keep the supervisor's signals, its interval timer above all, on the main
 /// thread. A worker in the middle of a network call must not be interrupted.
-fn block_signals() {
+pub(crate) fn block_signals() {
     // SAFETY: plain signal-mask calls on the current thread.
     unsafe {
         let mut all: libc::sigset_t = std::mem::zeroed();

@@ -69,14 +69,18 @@ during research made 3,150 file syscalls, 776 of which returned `ENOENT`.
   including background processes the command leaves behind. The kernel
   signals that with a hang-up on the listener.
 - A hang-up only counts once the command itself has exited. On GitHub's
-  hosted runners (kernel 7.0) the supervisor was seen to stop while the
-  command was still running, which left the command blocked for good; the
-  most likely cause is a hang-up raised early. After one such hang-up the
-  supervisor switches to a loop built on edge-triggered epoll, because in
-  that state neither `poll` nor the receive ioctl blocks, and ends when the
-  command has exited and the listener has been quiet for 200 ms.
+  hosted runners (kernel 7.0.0-1017-azure) `poll` on the listener was
+  observed to report `POLLERR` while the command was still running, about
+  once in 300 traced runs. It has not been seen on kernel 6.18, and why the
+  kernel does it is not known. Taking it for the end of tracing left the
+  command blocked for good, which was the cause of intermittent hangs in CI.
+  After such an event, or a hang-up that arrives early, the supervisor
+  switches to a loop built on edge-triggered epoll, because `poll` would
+  from then on return at once every time, and ends when the command has
+  exited and the listener has been quiet for 200 ms.
   `LAZY_RSPEC_DISTRUST_HANGUP=1` starts in that loop, and
-  `LAZY_RSPEC_EVENT_LOG=FILE` records each false hang-up.
+  `LAZY_RSPEC_EVENT_LOG=FILE` records each such event with what `poll`
+  reported.
 - An error while recording (the cache failing to store or plan) does not
   stop tracing; it is reported as a warning at the end. If tracing itself
   fails, the command is killed and the error reported, so nothing is left

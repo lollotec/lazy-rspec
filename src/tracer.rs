@@ -47,6 +47,9 @@ pub struct Stats {
     /// Notifications whose path could not be read or resolved. Each one is a
     /// dependency the trace may be missing.
     pub unreadable: u64,
+    /// Times the kernel signalled the end of tracing while the command was
+    /// still running.
+    pub false_hangups: u64,
 }
 
 struct Task {
@@ -145,49 +148,144 @@ impl<'a, S: Sink> Tracer<'a, S> {
         }
     }
 
-    /// Serve notifications until every traced process has exited. `on_idle`
-    /// runs whenever the wait is interrupted by a signal; the caller uses it
-    /// to reap the child.
-    pub fn run(&mut self, mut on_idle: impl FnMut()) -> io::Result<()> {
+    /// Serve notifications until every traced process has exited.
+    ///
+    /// `command_exited` reaps the traced command if it has finished and says
+    /// whether it has. It is called whenever a wait is interrupted, which the
+    /// caller's interval timer makes happen regularly, and before believing
+    /// the kernel that tracing is over.
+    pub fn run(&mut self, mut command_exited: impl FnMut() -> bool) -> io::Result<()> {
+        // Normally the listener is polled, and the kernel raises POLLHUP on
+        // it once no task uses the filter any more. Some kernels have been
+        // seen to raise it while the command is still running. Believing
+        // that leaves the command blocked on a supervisor that has gone, so
+        // a hang-up only counts once the command itself has exited. After a
+        // false one this loop is of no use, since poll would return at once
+        // for ever, and `run_without_hangup` takes over.
+        // Setting LAZY_RSPEC_DISTRUST_HANGUP starts in that mode, both to
+        // test it and as a way out on a kernel where it is needed.
+        let mut hangup_is_unreliable = std::env::var_os("LAZY_RSPEC_DISTRUST_HANGUP").is_some();
         loop {
+            if hangup_is_unreliable {
+                return self.run_without_hangup(&mut command_exited);
+            }
             let mut pfd = libc::pollfd { fd: self.listener, events: libc::POLLIN, revents: 0 };
             // SAFETY: one valid pollfd.
             let r = unsafe { libc::poll(&mut pfd, 1, -1) };
             if r < 0 {
                 let e = io::Error::last_os_error();
                 if e.kind() == io::ErrorKind::Interrupted {
-                    on_idle();
+                    command_exited();
                     continue;
                 }
                 return Err(e);
             }
             if pfd.revents & libc::POLLIN != 0 {
-                match seccomp::recv(self.listener) {
-                    Ok(n) => {
-                        self.stats.notifications += 1;
-                        self.handle(&n)?;
-                        // ENOENT here means the task died meanwhile.
-                        if let Err(e) = seccomp::send_continue(self.listener, n.id) {
-                            // Any other failure would leave the task blocked
-                            // for good, so it must not pass unnoticed.
-                            if e.raw_os_error() != Some(libc::ENOENT) {
-                                return Err(e);
-                            }
-                        }
-                    }
-                    Err(e) => match e.raw_os_error() {
-                        // Interrupted, or the notifying task was killed
-                        // between poll and recv.
-                        Some(libc::EINTR) => on_idle(),
-                        Some(libc::ENOENT) => {}
-                        _ => return Err(e),
-                    },
+                match self.receive_and_handle() {
+                    Ok(_) => {}
+                    Err(e) if e.raw_os_error() == Some(libc::EINTR) => drop(command_exited()),
+                    Err(e) => return Err(e),
                 }
-            } else if pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
-                break;
+            } else if pfd.revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
+                return Err(io::Error::other("the seccomp listener became unusable"));
+            } else if pfd.revents & libc::POLLHUP != 0 {
+                // A real hang-up can arrive a moment before the command is
+                // waitable, so give it a few milliseconds.
+                let mut exited = command_exited();
+                for _ in 0..20 {
+                    if exited {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    exited = command_exited();
+                }
+                if exited {
+                    break;
+                }
+                self.stats.false_hangups += 1;
+                hangup_is_unreliable = true;
             }
         }
         self.finish()
+    }
+
+    /// The loop for a kernel whose hang-up cannot be trusted.
+    ///
+    /// In that state neither poll nor the receive call blocks: both answer
+    /// at once that nothing is using the filter. Edge-triggered epoll does
+    /// block, because it reports the hang-up once and from then on wakes
+    /// only when a new notification is queued. Tracing ends when the command
+    /// has exited and the listener has gone quiet.
+    fn run_without_hangup(&mut self, command_exited: &mut impl FnMut() -> bool) -> io::Result<()> {
+        // SAFETY: plain epoll calls on descriptors this function owns or
+        // borrows for its duration.
+        let epoll = unsafe { OwnedFd::from_raw_fd(libc::epoll_create1(libc::EPOLL_CLOEXEC)) };
+        let mut event = libc::epoll_event { events: (libc::EPOLLIN | libc::EPOLLET) as u32, u64: 0 };
+        if unsafe { libc::epoll_ctl(epoll.as_raw_fd(), libc::EPOLL_CTL_ADD, self.listener, &mut event) } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        loop {
+            // Take everything that is pending before waiting again; an edge
+            // is only reported once.
+            loop {
+                match self.receive_and_handle() {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(e) if e.raw_os_error() == Some(libc::EINTR) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            if command_exited() {
+                self.drain()?;
+                break;
+            }
+            // The timeout is a safety net, as is the caller's interval timer.
+            // SAFETY: one valid event slot.
+            unsafe { libc::epoll_wait(epoll.as_raw_fd(), &mut event, 1, 100) };
+        }
+        self.finish()
+    }
+
+    /// Receive one notification, record it and let the syscall proceed.
+    /// Returns false if there was none to receive: the notifying task was
+    /// killed, or interrupted by a signal, before it could be received, or
+    /// nothing is using the filter. An interrupted receive is an error, with
+    /// EINTR, for the caller to act on.
+    fn receive_and_handle(&mut self) -> io::Result<bool> {
+        let n = match seccomp::recv(self.listener) {
+            Ok(n) => n,
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        self.stats.notifications += 1;
+        self.handle(&n)?;
+        match seccomp::send_continue(self.listener, n.id) {
+            // ENOENT means the task died meanwhile. Any other failure would
+            // leave the task blocked for good, so it must not pass unnoticed.
+            Err(e) if e.raw_os_error() != Some(libc::ENOENT) => Err(e),
+            _ => Ok(true),
+        }
+    }
+
+    /// Serve whatever is still arriving from processes the command left
+    /// behind, until the listener has been quiet for a moment.
+    fn drain(&mut self) -> io::Result<()> {
+        loop {
+            let mut pfd = libc::pollfd { fd: self.listener, events: libc::POLLIN, revents: 0 };
+            // SAFETY: one valid pollfd.
+            let r = unsafe { libc::poll(&mut pfd, 1, 200) };
+            if r > 0 && pfd.revents & libc::POLLIN != 0 {
+                match self.receive_and_handle() {
+                    Err(e) if e.raw_os_error() != Some(libc::EINTR) => return Err(e),
+                    _ => continue,
+                }
+            }
+            if r < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Ok(());
+        }
     }
 
     fn handle(&mut self, n: &Notif) -> io::Result<()> {

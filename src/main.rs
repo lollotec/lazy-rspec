@@ -251,7 +251,10 @@ fn supervise<S: tracer::Sink>(
     };
 
     let mut tracer = tracer::Tracer::new(child.listener.as_raw_fd(), policy, cache, sink);
-    let traced = tracer.run(|| reap(false));
+    let traced = tracer.run(|| {
+        reap(false);
+        status.get().is_some()
+    });
     let tracer::Tracer { sink, stats, sink_error, .. } = tracer;
     if traced.is_err() {
         // The supervisor has stopped answering, and every traced process is
@@ -271,6 +274,12 @@ fn supervise<S: tracer::Sink>(
         eprintln!("lazy-rspec: warning: recording this run failed part-way: {e}");
     }
 
+    if stats.false_hangups > 0 {
+        record_event(&format!(
+            "the kernel signalled the end of tracing while the command was still running ({} time(s)); carried on",
+            stats.false_hangups
+        ));
+    }
     if stats.unreadable > 0 {
         eprintln!(
             "lazy-rspec: warning: {} file accesses could not be resolved; the trace is incomplete",
@@ -280,6 +289,18 @@ fn supervise<S: tracer::Sink>(
     let st = status.get().unwrap_or(0);
     let code = if libc::WIFSIGNALED(st) { 128 + libc::WTERMSIG(st) } else { libc::WEXITSTATUS(st) };
     Ok((code, stats, sink))
+}
+
+/// Append a line to the file named by `LAZY_RSPEC_EVENT_LOG`, if set. For
+/// rare conditions that were handled but are worth knowing about, such as
+/// when hunting a problem that only shows up in CI.
+fn record_event(message: &str) {
+    use std::io::Write;
+    let Some(path) = std::env::var_os("LAZY_RSPEC_EVENT_LOG").filter(|p| !p.is_empty()) else { return };
+    if let Ok(mut file) = std::fs::File::options().create(true).append(true).open(path) {
+        let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+        let _ = writeln!(file, "pid {} kernel {}: {message}", std::process::id(), kernel.trim());
+    }
 }
 
 fn print_stats(stats: &tracer::Stats, cache: &statcache::StatCache, started: std::time::Instant) {

@@ -41,6 +41,8 @@ jobs:
     env:
       # A test whose tools are missing fails instead of skipping.
       LAZY_RSPEC_NO_SKIP: "1"
+      # Rare conditions the supervisor handled but that are worth seeing.
+      LAZY_RSPEC_EVENT_LOG: /tmp/lazy-rspec-events.log
     steps:
       - uses: actions/checkout@v4
       - uses: ruby/setup-ruby@v1
@@ -73,6 +75,11 @@ jobs:
           cargo test --locked
       - name: Ruby specs
         run: rspec
+      - name: Supervisor events
+        if: always()
+        run: |
+          uname -r
+          if [ -s "$LAZY_RSPEC_EVENT_LOG" ]; then cat "$LAZY_RSPEC_EVENT_LOG"; else echo "none"; fi
 
   s3-moto:
     name: S3 backend against moto

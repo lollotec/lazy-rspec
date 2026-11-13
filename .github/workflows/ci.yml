@@ -113,10 +113,8 @@ jobs:
     name: S3 backend against a signature-checking server
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    # Experimental: Versity Gateway rejects requests whose Signature Version 4
-    # is wrong, which moto does not. Not yet known to be a stable target, so
-    # a failure here does not fail the pipeline.
-    continue-on-error: true
+    # Versity Gateway rejects requests whose Signature Version 4 is wrong,
+    # which moto does not.
     env:
       LAZY_RSPEC_NO_SKIP: "1"
       AWS_ACCESS_KEY_ID: lazyrspecaccess

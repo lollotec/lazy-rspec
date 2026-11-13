@@ -290,10 +290,10 @@ everything in 1.5 s; a run answered locally took 0.24 s with `--remote` and
 0.21 s without. Latency to a real region will add to the first figure.
 
 The backend is tested against an in-process stand-in, AWS's documented
-signing examples, the `moto` mock server and, in CI, MinIO, which verifies
-signatures. It has not been run against AWS S3 itself beyond confirming
-that a signed request with invalid credentials reaches S3 over TLS and is
-rejected as such.
+signing examples and, in CI, two independent servers: `moto`, and Versity
+Gateway, which rejects wrongly signed requests. It has not been run against
+AWS S3 itself beyond confirming that a signed request with invalid
+credentials reaches S3 over TLS and is rejected as such.
 
 ### Sharing between machines
 

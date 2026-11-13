@@ -252,11 +252,24 @@ fn supervise<S: tracer::Sink>(
 
     let mut tracer = tracer::Tracer::new(child.listener.as_raw_fd(), policy, cache, sink);
     let traced = tracer.run(|| reap(false));
-    let tracer::Tracer { sink, stats, .. } = tracer;
+    let tracer::Tracer { sink, stats, sink_error, .. } = tracer;
+    if traced.is_err() {
+        // The supervisor has stopped answering, and every traced process is
+        // blocked on it or soon will be. Waiting for the command to finish
+        // would wait for ever, so end it.
+        // SAFETY: signalling our own child.
+        unsafe { libc::kill(child.pid, libc::SIGKILL) };
+    }
+    // Closing the listener makes any syscall still waiting on it fail
+    // instead of block.
+    drop(child.listener);
     while status.get().is_none() {
         reap(true);
     }
     traced.map_err(|e| format!("tracing failed: {e}"))?;
+    if let Some(e) = sink_error {
+        eprintln!("lazy-rspec: warning: recording this run failed part-way: {e}");
+    }
 
     if stats.unreadable > 0 {
         eprintln!(

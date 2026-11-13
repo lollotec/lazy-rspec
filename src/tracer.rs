@@ -119,6 +119,9 @@ pub struct Tracer<'a, S: Sink> {
     open: Vec<u32>,
     next_scope: u32,
     pub stats: Stats,
+    /// The first error a sink reported. Tracing carries on regardless: the
+    /// traced processes are blocked on the supervisor and must be served.
+    pub sink_error: Option<io::Error>,
 }
 
 impl<'a, S: Sink> Tracer<'a, S> {
@@ -138,6 +141,7 @@ impl<'a, S: Sink> Tracer<'a, S> {
             open: Vec::new(),
             next_scope: 1,
             stats: Stats::default(),
+            sink_error: None,
         }
     }
 
@@ -163,7 +167,13 @@ impl<'a, S: Sink> Tracer<'a, S> {
                         self.stats.notifications += 1;
                         self.handle(&n)?;
                         // ENOENT here means the task died meanwhile.
-                        let _ = seccomp::send_continue(self.listener, n.id);
+                        if let Err(e) = seccomp::send_continue(self.listener, n.id) {
+                            // Any other failure would leave the task blocked
+                            // for good, so it must not pass unnoticed.
+                            if e.raw_os_error() != Some(libc::ENOENT) {
+                                return Err(e);
+                            }
+                        }
                     }
                     Err(e) => match e.raw_os_error() {
                         // Interrupted, or the notifying task was killed
@@ -303,7 +313,9 @@ impl<'a, S: Sink> Tracer<'a, S> {
             self.root_paused = false;
         } else {
             let mut ctx = Ctx { policy: self.policy, cache: &mut *self.cache };
-            self.sink.mark(&mut ctx, mark, &self.stats)?;
+            if let Err(e) = self.sink.mark(&mut ctx, mark, &self.stats) {
+                self.sink_error.get_or_insert(e);
+            }
         }
         Ok(())
     }
@@ -396,7 +408,10 @@ impl<'a, S: Sink> Tracer<'a, S> {
             report.inputs.push(Input { path, state, flags });
         }
         let mut ctx = Ctx { policy: self.policy, cache: &mut *self.cache };
-        self.sink.scope_closed(&mut ctx, report, &self.stats)
+        if let Err(e) = self.sink.scope_closed(&mut ctx, report, &self.stats) {
+            self.sink_error.get_or_insert(e);
+        }
+        Ok(())
     }
 
     fn finish(&mut self) -> io::Result<()> {

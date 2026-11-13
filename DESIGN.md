@@ -528,9 +528,9 @@ gem, then `target/release/lazy-rspec` for a source checkout.
   - Ruby 3.3 and newer do not signal themselves in normal operation, so a
     suite is exposed only when something sends the test process a signal it
     traps: a signal-based sampling profiler, or `trap` handlers under load.
-  - Ruby 3.2 and older schedule threads with timer signals. The first CI
-    run on Ruby 3.2 hung in the Rails test, most likely from this, though
-    that cause was inferred and not confirmed. The gem requires Ruby 3.3.
+  - Ruby 3.2 and older are more exposed: under a stream of signals Ruby 3.2
+    raised `Errno::EINTR` from `File.read` where Ruby 3.3 retried the open.
+    The gem requires Ruby 3.3.
   - A handler installed with `SA_RESTART` is safe: the kernel restarts the
     syscall and the supervisor is notified again. Every notification,
     markers included, is handled idempotently for that reason.

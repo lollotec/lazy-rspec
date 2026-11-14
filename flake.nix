@@ -34,8 +34,9 @@
               ];
             };
             cargoLock.lockFile = ./Cargo.lock;
-            # aws-lc-sys, pulled in by the AWS SDK, builds C with CMake.
-            nativeBuildInputs = [ pkgs.cmake ];
+            # The AWS SDK's TLS uses AWS-LC. nixpkgs has the aws-lc-sys
+            # crate link the packaged library instead of building its own.
+            buildInputs = [ pkgs.aws-lc ];
             # The end-to-end tests trace real Ruby processes, which the
             # build sandbox neither provides nor permits. `nix develop`
             # followed by `cargo test` runs them.

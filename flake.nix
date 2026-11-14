@@ -34,11 +34,14 @@
               ];
             };
             cargoLock.lockFile = ./Cargo.lock;
-            # The AWS SDK's TLS uses AWS-LC. nixpkgs has the aws-lc-sys
-            # crate link the packaged library instead of building its own.
-            # The crate finds it through pkg-config.
+            # nixpkgs has crates that wrap C libraries link the packaged
+            # library instead of building their own copy, and they find it
+            # through pkg-config: AWS-LC for the AWS SDK's TLS, and zstd.
             nativeBuildInputs = [ pkgs.pkg-config ];
-            buildInputs = [ pkgs.aws-lc ];
+            buildInputs = [
+              pkgs.aws-lc
+              pkgs.zstd
+            ];
             # The end-to-end tests trace real Ruby processes, which the
             # build sandbox neither provides nor permits. `nix develop`
             # followed by `cargo test` runs them.

@@ -28,6 +28,32 @@ Installing from source compiles the supervisor, a Rust binary, so it needs a
 minutes, most of it the AWS SDK. To avoid that on other machines, build a
 precompiled gem once (see Packaging below) and install that.
 
+### With Nix
+
+The repository is a flake. To run lazy-rspec without installing the gem:
+
+```bash
+nix run github:pweldon/lazy-rspec -- run -- spec
+```
+
+It starts the fork server with whichever `ruby` is on `PATH`, so run it where
+your project's Ruby and gems are available (under `bundle exec`, or in your
+project's own dev shell).
+
+For working on lazy-rspec itself, `nix develop` gives a shell with the Rust
+and Ruby toolchains. Gems install into `.gems/` in the checkout:
+
+```bash
+nix develop
+```
+
+```bash
+bundle install && cargo test && bundle exec rspec
+```
+
+The tracer needs seccomp, which Nix's build sandbox does not allow, so the
+package build skips the test suite; run it from the dev shell.
+
 ## Usage
 
 ```bash

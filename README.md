@@ -231,6 +231,16 @@ binary inside, so installing it needs no Rust toolchain. The binary links
 against the build machine's glibc; build it on the oldest distribution you
 need to support.
 
+Pushing a `v*` tag runs CI, which builds both gems and attaches them to a
+GitHub Release. Install the precompiled one from that release (x86_64 Linux):
+
+```bash
+gem install --no-document https://github.com/pweldon/lazy-rspec/releases/download/v0.1.0/lazy_rspec-native.gem
+```
+
+Use the tag in the URL in place of `v0.1.0`. The release is the only place
+the gems are published; the tag must match the gem version.
+
 In a source checkout the `lazy-rspec` executable uses
 `target/release/lazy-rspec`, and `LAZY_RSPEC_BIN` overrides the location.
 

@@ -236,6 +236,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build gems
         run: rake gem:source gem:native
+      - name: Check the gems contain what they should
+        # A missing file here would otherwise only show up on a user's machine.
+        run: |
+          gem spec pkg/lazy_rspec-native.gem files | grep -qFx -- "- libexec/lazy-rspec"
+          gem spec pkg/lazy_rspec.gem files | grep -qFx -- "- ext/lazy_rspec/extconf.rb"
       - name: Install rspec
         # The gem depends on rspec-core only; the smoke test's spec also
         # needs rspec-expectations.
@@ -254,3 +259,36 @@ jobs:
           name: gems
           path: pkg/*.gem
           if-no-files-found: error
+
+  release:
+    name: Release
+    # Pushing a v* tag attaches the gems to a GitHub Release, so they can be
+    # installed from the repository without a Rust toolchain.
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: gems
+          path: pkg
+      - name: Check the tag matches the gem version
+        run: |
+          version=$(ruby -e 'require "rubygems/package"; puts Gem::Package.new("pkg/lazy_rspec.gem").spec.version')
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "tag $GITHUB_REF_NAME does not match gem version $version"
+            exit 1
+          fi
+      - name: Publish the gems to the release
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" pkg/*.gem --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" pkg/*.gem --verify-tag --generate-notes
+          fi

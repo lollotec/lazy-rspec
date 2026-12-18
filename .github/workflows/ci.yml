@@ -2,6 +2,11 @@ name: CI
 
 on:
   push:
+    branches: [main]
+    tags: ["v*"]
+  # Pull requests, including those from forks. The workflow uses no secrets
+  # and its token is read-only outside the tag-only release job.
+  pull_request:
   workflow_dispatch:
   schedule:
     # Mondays 04:17 UTC: the tests plus the longer soundness soak.
@@ -23,8 +28,8 @@ jobs:
     timeout-minutes: 20
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Formatting
         run: cargo fmt --check
       - name: Clippy
@@ -44,11 +49,11 @@ jobs:
       # Rare conditions the supervisor handled but that are worth seeing.
       LAZY_RSPEC_EVENT_LOG: /tmp/lazy-rspec-events.log
     steps:
-      - uses: actions/checkout@v4
-      - uses: ruby/setup-ruby@v1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
         with:
           ruby-version: ${{ matrix.ruby }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install gems
         # Installed outside Bundler: the Rails fixture app has no Gemfile and
         # loads these straight from the default gem home.
@@ -95,11 +100,11 @@ jobs:
       LAZY_RSPEC_TEST_S3_ENDPOINT: http://127.0.0.1:5000
       LAZY_RSPEC_TEST_S3_BUCKET: lazy-rspec-test
     steps:
-      - uses: actions/checkout@v4
-      - uses: ruby/setup-ruby@v1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
         with:
           ruby-version: "3.3"
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install gems
         run: gem install --no-document rspec
       - name: Start moto
@@ -131,20 +136,22 @@ jobs:
       AWS_SECRET_ACCESS_KEY: lazyrspecsecret
       AWS_REGION: us-east-1
       LAZY_RSPEC_TEST_S3_ENDPOINT: http://127.0.0.1:7070
+      # v1.12.0, pinned by digest so the image cannot change under the tag.
+      VERSITY_IMAGE: versity/versitygw@sha256:6c597c8e9f7aa4ea25ebc1c414349949d1b385a08eac84705e1ec2a876bb8158
       LAZY_RSPEC_TEST_S3_BUCKET: lazy-rspec-test
     steps:
-      - uses: actions/checkout@v4
-      - uses: ruby/setup-ruby@v1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
         with:
           ruby-version: "3.3"
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install gems
         run: gem install --no-document rspec
       - name: Start Versity Gateway
         run: |
           docker run -d --name gateway -p 7070:7070 \
             -e ROOT_ACCESS_KEY="$AWS_ACCESS_KEY_ID" -e ROOT_SECRET_KEY="$AWS_SECRET_ACCESS_KEY" \
-            versity/versitygw:latest posix /tmp
+            "$VERSITY_IMAGE" posix /tmp
           for attempt in $(seq 1 30); do
             aws --endpoint-url "$LAZY_RSPEC_TEST_S3_ENDPOINT" s3 mb "s3://$LAZY_RSPEC_TEST_S3_BUCKET" && break
             sleep 1
@@ -172,11 +179,11 @@ jobs:
     env:
       LAZY_RSPEC_NO_SKIP: "1"
     steps:
-      - uses: actions/checkout@v4
-      - uses: ruby/setup-ruby@v1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
         with:
           ruby-version: "3.3"
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install gems
         run: gem install --no-document rspec
       - name: Soak
@@ -199,11 +206,11 @@ jobs:
       LAZY_RSPEC_NO_SKIP: "1"
       LAZY_RSPEC_EVENT_LOG: /tmp/lazy-rspec-events.log
     steps:
-      - uses: actions/checkout@v4
-      - uses: ruby/setup-ruby@v1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
         with:
           ruby-version: "3.3"
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install gems
         run: gem install --no-document rspec rails rspec-rails sqlite3
       - name: Build tests
@@ -229,11 +236,11 @@ jobs:
     needs: test
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: ruby/setup-ruby@v1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
         with:
           ruby-version: "3.3"
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build gems
         run: rake gem:source gem:native
       - name: Check the gems contain what they should
@@ -254,7 +261,7 @@ jobs:
           gem uninstall --all --executables lazy_rspec
           gem install --no-document pkg/lazy_rspec.gem
           .github/smoke.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: gems
           path: pkg/*.gem
@@ -273,8 +280,8 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: gems
           path: pkg

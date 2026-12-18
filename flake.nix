@@ -85,7 +85,7 @@
             '';
             meta = {
               description = "Run only the RSpec files whose traced inputs changed";
-              homepage = "https://github.com/pweldon/lazy-rspec";
+              homepage = "https://github.com/lollotec/lazy-rspec";
               license = lib.licenses.mit;
               platforms = systems;
               mainProgram = "lazy-rspec";

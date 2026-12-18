@@ -14,11 +14,18 @@ Gem::Specification.new do |spec|
                      "whose inputs are unchanged, replaying their cached results. Linux only."
   spec.authors = ["lazy-rspec contributors"]
   spec.license = "MIT"
+  spec.homepage = "https://github.com/lollotec/lazy-rspec"
+  spec.metadata = {
+    "source_code_uri" => spec.homepage,
+    "bug_tracker_uri" => "#{spec.homepage}/issues",
+    "changelog_uri" => "#{spec.homepage}/blob/main/CHANGELOG.md",
+    "rubygems_mfa_required" => "true"
+  }
   # Ruby 3.2 and older schedule threads with signals, which can make a traced
   # file call fail. See "Signals" in DESIGN.md.
   spec.required_ruby_version = ">= 3.3"
 
-  spec.files = Dir["lib/**/*.rb", "exe/*", "README.md", "DESIGN.md"]
+  spec.files = Dir["lib/**/*.rb", "exe/*", "README.md", "DESIGN.md", "LICENSE", "CHANGELOG.md"]
   spec.bindir = "exe"
   spec.executables = %w[lazy-rspec lazy-rspec-runner]
   spec.require_paths = ["lib"]

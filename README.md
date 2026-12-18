@@ -23,7 +23,7 @@ it from a GitHub release or straight from this repository. Because the name
 is not registered on rubygems.org, do not add a bare `gem "lazy_rspec"` to a
 `Gemfile`: use one of the forms below, which say where the gem comes from.
 
-In the examples, replace `v0.1.0` with the
+In the examples, replace `v0.1.1` with the
 [release](https://github.com/lollotec/lazy-rspec/releases) you want.
 
 ### From a release (precompiled)
@@ -36,7 +36,7 @@ For a project that uses Bundler, unpack the gem into the project and point
 the `Gemfile` at it:
 
 ```bash
-curl -fsSLO https://github.com/lollotec/lazy-rspec/releases/download/v0.1.0/lazy_rspec-native.gem
+curl -fsSLO https://github.com/lollotec/lazy-rspec/releases/download/v0.1.1/lazy_rspec-native.gem
 ```
 
 ```bash
@@ -59,7 +59,7 @@ Commit `vendor/lazy_rspec-native`, or run the three commands in CI before
 Without Bundler, install the gem directly:
 
 ```bash
-gem install --no-document https://github.com/lollotec/lazy-rspec/releases/download/v0.1.0/lazy_rspec-native.gem
+gem install --no-document https://github.com/lollotec/lazy-rspec/releases/download/v0.1.1/lazy_rspec-native.gem
 ```
 
 and run `lazy-rspec` without `bundle exec`.
@@ -70,7 +70,7 @@ Add the gem to your `Gemfile`, pinned to a release tag:
 
 ```ruby
 group :development, :test do
-  gem "lazy_rspec", git: "https://github.com/lollotec/lazy-rspec", tag: "v0.1.0"
+  gem "lazy_rspec", git: "https://github.com/lollotec/lazy-rspec", tag: "v0.1.1"
 end
 ```
 

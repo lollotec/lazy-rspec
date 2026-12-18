@@ -3,7 +3,7 @@
 Notable changes to lazy-rspec. Versions follow
 [Semantic Versioning](https://semver.org).
 
-## Unreleased
+## 0.1.1 (2026-12-18)
 
 - Added the MIT `LICENSE` file, which now ships in the gems.
 - The repository lives at `github.com/lollotec/lazy-rspec`; install

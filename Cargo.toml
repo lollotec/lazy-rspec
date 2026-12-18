@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 description = "Run only the RSpec files whose traced inputs changed"
 license = "MIT"
+repository = "https://github.com/lollotec/lazy-rspec"
 
 [dependencies]
 blake3 = "1"

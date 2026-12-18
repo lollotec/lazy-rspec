@@ -1,5 +1,8 @@
 # lazy-rspec
 
+[![CI](https://github.com/lollotec/lazy-rspec/actions/workflows/ci.yml/badge.svg)](https://github.com/lollotec/lazy-rspec/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 Run only the RSpec files whose inputs changed. lazy-rspec traces the system
 calls a spec makes, hashes every project file it consulted, and will skip the
 spec next time if those hashes are unchanged.
@@ -11,29 +14,81 @@ Linux only (x86_64 and aarch64), kernel 5.19 or newer; Ruby 3.3 or newer. See
 
 All six planned milestones are implemented, and the gem is packaged with its
 binary and an S3 store backend. Not done: parallel workers, watch mode, and
-a DynamoDB store backend. The gem is not published to rubygems.org.
+a DynamoDB store backend.
 
 ## Install
 
-Add the gem to your `Gemfile`:
+lazy-rspec is not published to rubygems.org and is not going to be. Install
+it from a GitHub release or straight from this repository. Because the name
+is not registered on rubygems.org, do not add a bare `gem "lazy_rspec"` to a
+`Gemfile`: use one of the forms below, which say where the gem comes from.
+
+In the examples, replace `v0.1.0` with the
+[release](https://github.com/lollotec/lazy-rspec/releases) you want.
+
+### From a release (precompiled)
+
+Each release carries `lazy_rspec-native.gem`, which has the supervisor binary
+inside, so nothing is compiled on install. It is built for x86_64 Linux with
+glibc. On aarch64, or with another libc, install from the repository instead.
+
+For a project that uses Bundler, unpack the gem into the project and point
+the `Gemfile` at it:
+
+```bash
+curl -fsSLO https://github.com/lollotec/lazy-rspec/releases/download/v0.1.0/lazy_rspec-native.gem
+```
+
+```bash
+gem unpack lazy_rspec-native.gem --target vendor
+```
+
+```bash
+gem spec lazy_rspec-native.gem --ruby > vendor/lazy_rspec-native/lazy_rspec.gemspec
+```
 
 ```ruby
 group :development, :test do
-  gem "lazy_rspec", git: "https://github.com/pweldon/lazy-rspec"
+  gem "lazy_rspec", path: "vendor/lazy_rspec-native"
 end
 ```
 
-Installing from source compiles the supervisor, a Rust binary, so it needs a
-[Rust toolchain](https://rustup.rs) and a C compiler, and takes a few
-minutes, most of it the AWS SDK. To avoid that on other machines, build a
-precompiled gem once (see Packaging below) and install that.
+Commit `vendor/lazy_rspec-native`, or run the three commands in CI before
+`bundle install`.
+
+Without Bundler, install the gem directly:
+
+```bash
+gem install --no-document https://github.com/lollotec/lazy-rspec/releases/download/v0.1.0/lazy_rspec-native.gem
+```
+
+and run `lazy-rspec` without `bundle exec`.
+
+### From the repository (compiled on install)
+
+Add the gem to your `Gemfile`, pinned to a release tag:
+
+```ruby
+group :development, :test do
+  gem "lazy_rspec", git: "https://github.com/lollotec/lazy-rspec", tag: "v0.1.0"
+end
+```
+
+Leave out `tag:` to follow `main`. Installing this way compiles the
+supervisor, a Rust binary, so it needs a [Rust toolchain](https://rustup.rs)
+and a C compiler, and takes a few minutes, most of it the AWS SDK. Each
+release also carries `lazy_rspec.gem`, the same source as a gem file, which
+compiles the same way under `gem install`.
+
+To compile once and reuse the result on other machines, build your own
+precompiled gem (see Packaging below).
 
 ### With Nix
 
 The repository is a flake. To run lazy-rspec without installing the gem:
 
 ```bash
-nix run github:pweldon/lazy-rspec -- run -- spec
+nix run github:lollotec/lazy-rspec -- run -- spec
 ```
 
 It starts the fork server with whichever `ruby` is on `PATH`, so run it where
@@ -232,14 +287,8 @@ against the build machine's glibc; build it on the oldest distribution you
 need to support.
 
 Pushing a `v*` tag runs CI, which builds both gems and attaches them to a
-GitHub Release. Install the precompiled one from that release (x86_64 Linux):
-
-```bash
-gem install --no-document https://github.com/pweldon/lazy-rspec/releases/download/v0.1.0/lazy_rspec-native.gem
-```
-
-Use the tag in the URL in place of `v0.1.0`. The release is the only place
-the gems are published; the tag must match the gem version.
+GitHub Release. The release is the only place the gems are published; the
+tag must match the gem version. See Install above for using them.
 
 In a source checkout the `lazy-rspec` executable uses
 `target/release/lazy-rspec`, and `LAZY_RSPEC_BIN` overrides the location.
@@ -284,3 +333,9 @@ File.exist?("/.lazy-rspec/mark/begin/spec/models/user_spec.rb")
 # ... load and run the spec file ...
 File.exist?("/.lazy-rspec/mark/end/spec/models/user_spec.rb")
 ```
+
+## Contributing and license
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for how to build, test and send
+changes, and [SECURITY.md](SECURITY.md) for reporting a vulnerability.
+lazy-rspec is released under the [MIT License](LICENSE).

@@ -16,9 +16,9 @@ Linux only. Requires kernel 5.19 or newer.
 | Languages | Rust binary for tracing, hashing and the cache; thin Ruby gem for RSpec integration |
 | Cache | Append-only, mergeable, behind a backend interface |
 | Backends | Filesystem and S3 (the interface must also fit DynamoDB) |
-| In scope for v1 | Rails support, CI-shareable cache |
+| In scope for v1 | Rails support, CI-shareable cache, S3 backend |
 | Rails boot | Harness disables bootsnap and eager loading |
-| Out of scope for v1 | Parallel workers, watch mode, S3 and DynamoDB backends, ptrace fallback |
+| Out of scope for v1 | Parallel workers, watch mode, DynamoDB backend, ptrace fallback |
 
 ## Background
 

@@ -1,6 +1,6 @@
 [package]
 name = "lazy-rspec"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "Run only the RSpec files whose traced inputs changed"
 license = "MIT"

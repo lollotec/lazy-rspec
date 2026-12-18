@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 module LazyRspec
-  VERSION = "0.1.1"
+  VERSION = "0.1.2"
 
   # Paths under this prefix never exist. Probing one is how a process tells
   # the tracing supervisor where a spec file's work begins and ends; without

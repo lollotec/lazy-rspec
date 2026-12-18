@@ -3,6 +3,11 @@
 Notable changes to lazy-rspec. Versions follow
 [Semantic Versioning](https://semver.org).
 
+## 0.1.2 (2026-12-18)
+
+- Updated dependencies: zstd 0.14.5, blake3 1.8.9, tokio 1.54.2 and
+  aws-smithy-http-client 1.5.3.
+
 ## 0.1.1 (2026-12-18)
 
 - Added the MIT `LICENSE` file, which now ships in the gems.
